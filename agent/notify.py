@@ -63,6 +63,7 @@ MIN_TIMEOUT, MAX_TIMEOUT = 3, 30
 DEFAULT_RENOTIFY = 6 * 3600          # 同一异常默认 6 小时提醒一次，不是每次巡检都发
 MIN_RENOTIFY, MAX_RENOTIFY = 300, 7 * 86400
 TEXT_LIMIT = 3500                    # 单条消息字符上限（超出按项截断，指向报告）
+MAX_WEBHOOK_RESPONSE = 64 * 1024
 MAX_ATTEMPTS = 5
 RETRY_BASE = 60                      # 首次重试 60s，之后指数退避
 RETRY_MAX = 3600
@@ -527,6 +528,11 @@ def _read_notification(path: Path) -> dict | None:
         return None
     if any(not isinstance(item.get("title"), str) for item in data.get("recoveries", [])):
         return None
+    audiences = [data.get("recipient_ids"), data.get("smtp_accepted_recipient_ids")]
+    audiences.extend(r.get("recipient_ids") for r in data.get("recoveries", []))
+    if any(not isinstance(ids, list) or any(not isinstance(rid, str) for rid in ids)
+           for ids in audiences if ids is not None):
+        return None
     if "report_paths" in data and (not isinstance(data["report_paths"], list)
                                   or any(not isinstance(p, str) for p in data["report_paths"])):
         return None
@@ -628,6 +634,8 @@ def _response_error(fmt: str, body: str) -> str | None:
         data = json.loads(body)
     except (json.JSONDecodeError, TypeError):
         return None
+    except (RecursionError, ValueError):
+        return "webhook JSON 回执超出解析器限制"
     if not isinstance(data, dict):
         return None
     if fmt == "dingtalk" and data.get("errcode") not in (None, 0, "0"):
@@ -652,7 +660,13 @@ def _post(url: str, payload: dict, timeout: int) -> tuple[int, str]:
     opener = urllib.request.build_opener(_NoRedirect)
     try:
         with opener.open(request, timeout=timeout) as response:
-            return int(response.status), response.read(2048).decode("utf-8", "replace")
+            expected = response.length
+            body = response.read(MAX_WEBHOOK_RESPONSE + 1)
+            if len(body) > MAX_WEBHOOK_RESPONSE:
+                raise NotifyError("webhook 回执超过大小上限")
+            if expected is not None and len(body) < expected:
+                raise http.client.IncompleteRead(body, expected - len(body))
+            return int(response.status), body.decode("utf-8", "replace")
     except urllib.error.HTTPError as e:  # 必须是 URLError 之前，HTTPError 是它的子类
         try:
             body = e.read(512).decode("utf-8", "replace")
@@ -1080,6 +1094,18 @@ def _older_observation(state: dict, fp: str, rec: dict, now: float,
             > _observation_ts(rec, now, signal, scope=_observation_scope(fp)))
 
 
+def _recovered_recipients(entry: dict | None, fp: str) -> set:
+    if not entry or not entry.get("pending_recovery"):
+        return set()
+    notif = get_notification(entry.get("notification_id")) or {}
+    accepted = set(notif.get("smtp_accepted_recipient_ids") or [])
+    for item in notif.get("recoveries") or []:
+        if item["fingerprint"] == fp:
+            scope = item.get("recipient_ids")
+            return accepted if scope is None else accepted.intersection(scope)
+    return set()
+
+
 def _plan(state: dict, current: dict, signal: dict | None, rec: dict,
           now: float, cfg: dict) -> tuple[list, list, dict]:
     """决定本次要发什么：返回 (待发异常, 恢复项, 统计)。只改内存状态，由调用方落盘。"""
@@ -1095,7 +1121,9 @@ def _plan(state: dict, current: dict, signal: dict | None, rec: dict,
         prev = items.get(fp) if isinstance(items.get(fp), dict) else None
         prev_sev = prev.get("severity") if prev else None
         last_notified = _finite(prev.get("notified_at"), None) if prev else None
-        if prev is None or prev_sev is None:
+        # 部分收件人已收到恢复，本次复发须立即通知，即使其他人仍在等恢复补发。
+        recovered_recipients = _recovered_recipients(prev, fp)
+        if prev is None or prev_sev is None or recovered_recipients:
             action = "new"
         elif (prev.get("notified_severity") or prev_sev) != item["severity"]:
             # 级别变化（含 critical → unknown 这种"测不到了"）要告诉人；
@@ -1132,6 +1160,15 @@ def _plan(state: dict, current: dict, signal: dict | None, rec: dict,
             entry.pop("delivered_recipient_ids", None)
             entry.pop("notified_at", None)
             entry.pop("muted_at", None)
+        if recovered_recipients:
+            audience = entry.get("delivered_recipient_ids")
+            if audience is None:  # 旧记录未限定受众，按既有的全配置收件人语义处理。
+                audience = [_recipient_id(addr) for addr in cfg.get("mail_to") or []]
+            entry["delivered_recipient_ids"] = sorted(set(audience) - recovered_recipients)
+            if not entry["delivered_recipient_ids"]:
+                entry["delivered_at"] = None
+            entry["needs_notify"] = True
+            entry.pop("event_severity", None)
         entry.pop("recovered_at", None)
         entry.pop("pending_recovery", None)
         items[fp] = entry

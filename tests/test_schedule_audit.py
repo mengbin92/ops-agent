@@ -1,4 +1,6 @@
 """调度与场景的离线回归。"""
+import io
+import json
 import os
 import tempfile
 import threading
@@ -22,6 +24,75 @@ class ScheduleAuditTests(unittest.TestCase):
         state = patch.object(core, "STATE_DIR", self.state)
         state.start()
         self.addCleanup(state.stop)
+
+    def test_recurrence_after_partial_recovery_emails_a_new_alert(self):
+        a, b = "first@example.test", "second@example.test"
+        notify.save_config({"channel": "email", "smtp_host": "smtp.example.test",
+                            "smtp_port": 465, "mail_from": "ops@example.test", "mail_to": [a, b]})
+        for i, (refused, final_recipients) in enumerate([
+                ([a, b], [b]), ([a], [b]), ([b], [a, b]), ([], [a, b])]):
+            with self.subTest(refused=refused), patch.object(notify.smtplib, "SMTP_SSL") as smtp:
+                server = smtp.return_value
+                later = (450, b"later")
+                server.send_message.side_effect = [{}, {b: later}, dict.fromkeys(refused, later), {}]
+                failed = {"task_id": f"sch-fixture-{i}", "status": "failed"}
+                healthy = dict(failed, status="succeeded")
+                notify.process_run(failed)
+                partial = notify.process_run(healthy)["notification"]
+                self.assertEqual(partial["smtp_accepted_recipient_ids"], [notify._recipient_id(a)])
+                recurrence = notify.process_run(failed)["notification"]
+                self.assertEqual(recurrence["kind"], "anomaly")
+                self.assertIn(a, server.send_message.call_args.kwargs["to_addrs"])
+                self.assertEqual(notify.retry_pending(notif_id=partial["id"])[0]["status"],
+                                 "superseded")
+                final = notify.process_run(healthy)["notification"]
+                self.assertEqual(final["kind"], "recovery")
+                self.assertEqual(server.send_message.call_args.kwargs["to_addrs"], final_recipients)
+                self.assertEqual(server.send_message.call_count, 4)
+
+    def test_failed_recurrence_after_every_recipient_of_that_item_recovered(self):
+        failed = {"task_id": "x", "status": "failed"}
+        fp = "run:x"
+        state = {"items": {fp: {"severity": "critical", "pending_recovery": 2, "delivered_at": 1,
+                                "delivered_recipient_ids": ["a"], "notification_id": "mixed"}}}
+        mixed = {"smtp_accepted_recipient_ids": ["a", "b"], "recoveries": [
+            {"fingerprint": fp, "recipient_ids": ["a"]},
+            {"fingerprint": "run:y", "recipient_ids": ["b", "c"]}]}
+        with patch.object(notify, "get_notification", return_value=mixed):
+            alerts, _, _ = notify._plan(state, notify._current_items(failed, None), None, failed, 3, {})
+        self.assertEqual([item["fingerprint"] for item in alerts], [fp])
+        notify._mark_delivery(state, {"id": "new", "items": alerts, "fingerprints": [fp]},
+                              3, [], delivered=False)
+        _, recoveries, counts = notify._plan(state, {}, None, dict(failed, status="succeeded"), 4, {})
+        self.assertEqual(recoveries, [])
+        self.assertEqual(counts["cleared"], 1)
+
+    def test_webhook_reads_complete_acknowledgement(self):
+        cfg = notify.save_config({"url": "https://webhook.example.test/alerts"})
+        for body, length, expected in [
+                (json.dumps({"error": "x" * 3000}).encode(), None, "failed"),
+                (b'{"success":', 80, "failed"), (b" " * 100_000, None, "failed"),
+                (b'{"success":false,"value":' + b"9" * 5000 + b"}", None, "failed"),
+                (json.dumps({"message": "x" * 3000}).encode(), None, "sent")]:
+            with self.subTest(length=length, size=len(body)):
+                response = io.BytesIO(body)
+                response.length = length
+                response.status = 200
+                with patch.object(notify.urllib.request, "build_opener") as opener:
+                    opener.return_value.open.return_value = response
+                    result = notify._deliver(cfg, {"kind": "test", "text": "fixture"})
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["next_attempt_ts"] > 0, expected == "failed")
+
+    def test_webhook_parser_limits_leave_a_retryable_failure(self):
+        cfg = notify.save_config({"url": "https://webhook.example.test/alerts"})
+        for error in (RecursionError(), ValueError("integer exceeds digit limit")):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(notify, "_send", return_value=(200, "{}")), \
+                    patch.object(notify.json, "loads", side_effect=error):
+                result = notify._deliver(cfg, {"kind": "test", "text": "fixture"})
+                self.assertEqual(result["status"], "failed")
+                self.assertGreater(result["next_attempt_ts"], 0)
 
     def test_group_only_check_sends_recovery_on_positive_evidence(self):
         check_id = "local/resources/disk"
