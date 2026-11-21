@@ -20,6 +20,73 @@ from agent import (a2a_cli, a2a_client, a2a_executor, a2a_server, checks, llm,
 
 
 class RuntimeAuditTests(unittest.TestCase):
+    def test_automatic_goal_turn_cannot_grant_itself_more_rounds(self):
+        for action in ("resume", "create"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(core, "STATE_DIR", Path(tmp)):
+                state = repl.ReplState(None)
+                state.session.append({"role": "user", "content": "巡检"})
+                ctx = tools.ToolContext(session_id=state.session.id, goal_continuation=True)
+                repl.goal_mod.create(state.session.id, "巡检", max_rounds=1)
+
+                def run_turn(_prompt, _session, auto_ctx, **kwargs):
+                    if action == "create":
+                        tools.dispatch("goal", {"action": "complete"}, auto_ctx)
+                    tools.dispatch("goal", {"action": action, "objective": "继续巡检"}, auto_ctx)
+                    self.assertEqual(run.call_count, 1, "自动续跑超出用户设定的一轮预算")
+
+                with patch.object(loop, "run_turn", side_effect=run_turn) as run, \
+                        redirect_stdout(io.StringIO()):
+                    repl._continue_goal(state, ctx)
+                self.assertEqual(run.call_count, 1)
+                self.assertTrue(ctx.goal_continuation)
+
+    @unittest.skipIf(repl.readline is None, "readline unavailable")
+    def test_repl_history_redacts_existing_and_new_entries(self):
+        history = repl.readline
+        history.clear_history()
+        self.addCleanup(history.clear_history)
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(repl, "HISTORY_FILE", Path(tmp) / "history"):
+            history.add_history("password=fixture-old")
+            history.write_history_file(str(repl.HISTORY_FILE))
+            history.clear_history()
+            repl._load_history()
+            self.assertNotIn("fixture-old", history.get_history_item(1))
+            self.assertNotIn(b"fixture-old", repl.HISTORY_FILE.read_bytes())
+            encoded = "Zml4dHVyZS1rZXktYm9keQ=="
+            quoted = "grep '-----BEGIN PRIVATE KEY-----' sample.txt"
+            for line in ("token=fixture-new", "-----BEGIN PRIVATE KEY-----", "Proc-Type: 4,ENCRYPTED",
+                         "DEK-Info: AES-256-CBC,01020304", encoded, "abcd", "-----END PRIVATE KEY-----",
+                         quoted, "uname -a", "-----BEGIN PRIVATE KEY-----", encoded, "date", "普通巡检"):
+                history.add_history(line)
+            for assignment, quote in (("PRIVATE_KEY=", '"'), ("export TLS_KEY=", "'")):
+                for line in (assignment + quote + "-----BEGIN RSA PRIVATE KEY-----",
+                             encoded, "abcd", "-----END RSA PRIVATE KEY-----" + quote):
+                    history.add_history(line)
+            repl._save_history()
+            history.clear_history()
+            history.read_history_file(str(repl.HISTORY_FILE))
+            entries = [history.get_history_item(i)
+                       for i in range(1, history.get_current_history_length() + 1)]
+            self.assertNotIn("fixture", "\n".join(entries))
+            self.assertNotIn(encoded, entries)
+            self.assertNotIn("abcd", entries)
+            self.assertFalse(any("ENCRYPTED" in line or "DEK-Info" in line for line in entries))
+            for command in (quoted, "uname -a", "date", "普通巡检"):
+                self.assertIn(command, entries)
+            self.assertEqual(repl.HISTORY_FILE.stat().st_mode & 0o777, 0o600)
+
+    def test_repl_skips_persistent_history_without_readline_editing_support(self):
+        history = SimpleNamespace(read_history_file=Mock(), write_history_file=Mock())
+        with tempfile.TemporaryDirectory() as tmp, patch.object(repl, "readline", history), \
+                patch.object(repl, "HISTORY_FILE", Path(tmp) / "history"):
+            repl.HISTORY_FILE.write_text("legacy", encoding="utf-8")
+            repl._load_history()
+            repl._save_history()
+            history.read_history_file.assert_not_called()
+            history.write_history_file.assert_not_called()
+
     def test_probe_does_not_accept_a_general_command_authorization(self):
         with patch.object(core, "classify", return_value=("R1", None)), \
                 patch.object(core, "check_stamp", return_value=True) as check_stamp, \

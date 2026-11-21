@@ -5,11 +5,15 @@ SSE 输出：每条助手消息组装、脱敏后以 Markdown 渲染。
 """
 from __future__ import annotations
 
+import copy
 import datetime
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 from . import goal as goal_mod
 from . import loop, markdown, session as sess_mod, tools
@@ -69,24 +73,75 @@ except ImportError:  # Windows 无 readline
 
 HISTORY_FILE = tools.core.STATE_DIR / "repl_history"
 HISTORY_LIMIT = 1000
+_KEY_BEGIN = re.compile(r"""(?:(?:export\s+)?[A-Za-z_]\w*\s*=\s*["']?)?"""
+                        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+_KEY_END = re.compile(r"""-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----["']?""")
+_KEY_DATA = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+_KEY_METADATA = re.compile(r"(?:Proc-Type:\s*4,ENCRYPTED|DEK-Info:\s*[\w-]+,[0-9a-fA-F]+)", re.I)
+
+
+def _history_supported() -> bool:
+    methods = ("get_current_history_length", "get_history_item", "replace_history_item")
+    return all(callable(getattr(readline, method, None)) for method in methods)
+
+
+def _redact_history() -> bool:
+    changed = False
+    inside_key = False
+    for index in range(readline.get_current_history_length()):
+        item = readline.get_history_item(index + 1)
+        if item is None:
+            continue
+        lines = item.split("\n")
+        next_item = readline.get_history_item(index + 2) or ""
+        for i, line in enumerate(lines):
+            value = line.strip()
+            if _KEY_END.fullmatch(value):
+                inside_key = False
+                lines[i] = tools.core.REDACTED
+                continue
+            if _KEY_BEGIN.fullmatch(value):
+                inside_key = True
+            elif inside_key:
+                following = lines[i + 1] if i + 1 < len(lines) else next_item.partition("\n")[0]
+                # A short lowercase word can be a command after an interrupted paste (e.g. date).
+                # It is a key fragment if the next line closes the frame.
+                short_word = len(value) < 64 and value.isalpha() and value.islower()
+                inside_key = (not value or bool(_KEY_METADATA.fullmatch(value))
+                              or bool(_KEY_DATA.fullmatch(value)
+                                      and (not short_word or _KEY_END.fullmatch(following.strip()))))
+            if inside_key:
+                lines[i] = tools.core.REDACTED
+        safe = tools.core.redact("\n".join(lines))
+        if safe != item:
+            readline.replace_history_item(index, safe)
+            changed = True
+    return changed
 
 
 def _load_history() -> None:
-    if readline and HISTORY_FILE.exists():
+    if _history_supported() and HISTORY_FILE.exists():
         try:
             readline.read_history_file(str(HISTORY_FILE))
-        except OSError:
+            if _redact_history():
+                _save_history()
+        except (OSError, NotImplementedError):
             pass
 
 
 def _save_history() -> None:
-    if not readline:
+    if not _history_supported():
         return
     try:
+        _redact_history()
         readline.set_history_length(HISTORY_LIMIT)
-        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        readline.write_history_file(str(HISTORY_FILE))
-    except OSError:
+        HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.TemporaryDirectory(dir=HISTORY_FILE.parent) as tmp:
+            path = Path(tmp) / "history"
+            readline.write_history_file(str(path))
+            os.chmod(path, 0o600)
+            os.replace(path, HISTORY_FILE)
+    except (OSError, NotImplementedError):
         pass
 
 
@@ -167,6 +222,8 @@ class ReplState:
 
 def _continue_goal(state: "ReplState", ctx: tools.ToolContext) -> None:
     """一轮结束后按目标状态自动续跑，直到完成/受阻/轮次用尽。"""
+    ctx = copy.copy(ctx)
+    ctx.goal_continuation = False  # 续跑轮可结束目标，但新增和重置预算须等用户输入。
     while True:
         try:
             msg = goal_mod.continuation(state.session.id)

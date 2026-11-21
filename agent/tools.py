@@ -51,7 +51,7 @@ class ToolContext:
     allowed：工具白名单（子代理只读），None = 全部。
     model：父代理使用的模型，子代理沿用（--model 覆盖时保持一致）。
     session_id：长目标按会话绑定；没有会话 id 时 goal 不可用。
-    goal_continuation：只有 REPL 会跨轮续跑，-p/RPC/定时任务为 False。
+    goal_continuation：REPL 的用户输入轮可创建/恢复长目标并分配续跑预算。
     deadline：整任务时间预算（time.monotonic 秒），None = 不设限；到点不再启动后续调用。
     cancelled：A2A 取消事件，已启动的调用退出后停止后续工作。
     evidence_errors：规则采集/摘要保存错误，由调度程序读取，不能由模型的正常结论覆盖。
@@ -886,12 +886,12 @@ def _goal(args: dict, ctx: ToolContext) -> str:
         return "[目标] 当前上下文没有会话 id，goal 不可用"
     action = args.get("action")
     try:
+        if action in ("create", "resume") and not ctx.goal_continuation:
+            return ("[目标] 只有 REPL 的用户输入轮可以创建或恢复目标。"
+                    "当前轮不会自动续跑新目标或重置已有预算。")
         if action == "status":
             return goal_mod.format_one(goal_mod.get(ctx.session_id))
         if action == "create":
-            if not ctx.goal_continuation:
-                return ("[目标] 当前形态（-p / RPC / 定时任务）不会自动续跑："
-                        "请直接在本轮完成；需要跨轮推进请在 REPL 里创建目标。")
             st = goal_mod.create(ctx.session_id, args.get("objective") or "",
                                  args.get("max_rounds") or goal_mod.DEFAULT_MAX_ROUNDS)
             return (f"[目标] 已创建 {st['id']}：{st['objective']}"
