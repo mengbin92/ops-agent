@@ -42,11 +42,11 @@ def _text_parts(message) -> str:
     return "\n".join(out)
 
 
-def _task_text(task) -> str:
-    """任务正文：产物优先，其次终态消息。
-
-    与 ops-agent 服务端的约定一致：正文放 artifact（name=reply），状态消息只放摘要。
-    """
+def _task_text(task, state: str) -> str:
+    """待答问题来自当前状态；完成任务的完整正文在产物中。"""
+    message = _text_parts(task.status.message)
+    if state == "TASK_STATE_INPUT_REQUIRED":
+        return message
     chunks = []
     for artifact in getattr(task, "artifacts", []) or []:
         for part in artifact.parts:
@@ -54,9 +54,7 @@ def _task_text(task) -> str:
                 chunks.append(part.text)
     if chunks:
         return "\n".join(chunks)
-    if task.HasField("status") and task.status.HasField("message"):
-        return _text_parts(task.status.message)
-    return ""
+    return message
 
 
 def _state_name(state) -> str:
@@ -103,18 +101,27 @@ async def _send_async(url: str, text: str, task_id: str | None,
         async for resp in client.send_message(pb.SendMessageRequest(message=message)):
             if resp.HasField("task"):
                 task = resp.task
+                state = _state_name(task.status.state)
                 result.update(task_id=task.id, context_id=task.context_id,
-                              state=_state_name(task.status.state),
-                              text=_task_text(task))
+                              state=state, text=_task_text(task, state))
             elif resp.HasField("message"):
                 result.update(state="TASK_STATE_COMPLETED", text=_text_parts(resp.message))
             elif resp.HasField("status_update"):
                 upd = resp.status_update
                 result.update(task_id=upd.task_id, context_id=upd.context_id,
                               state=_state_name(upd.status.state))
-                if upd.status.HasField("message"):
+                # 缺少问题的待答更新也须清除前一条正文，避免用户对旧产物作答。
+                if upd.status.HasField("message") or result["state"] == "TASK_STATE_INPUT_REQUIRED":
                     result["text"] = _text_parts(upd.status.message)
         result["needs_input"] = result["state"] == "TASK_STATE_INPUT_REQUIRED"
+        if result["needs_input"] and not result["text"].strip():
+            ids = []
+            for key in ("task_id", "context_id"):
+                value = result[key]
+                if token:
+                    value = value.replace(token, core.REDACTED)
+                ids.append(f"{key}={core.redact(value)[:128]!r}")
+            raise RuntimeError("对端要求答复但未提供文本问题，无法确认。" + " ".join(ids))
         return result
 
 

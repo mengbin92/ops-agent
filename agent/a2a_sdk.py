@@ -17,13 +17,13 @@ from __future__ import annotations
 import sys
 from types import SimpleNamespace
 
+MIN_PYTHON = (3, 11)
+PYTHON_REQUIREMENT = "Python >= " + ".".join(map(str, MIN_PYTHON))
 INSTALL_HINT = (
     "缺少 A2A 依赖（官方 a2a-sdk）。安装后重试：\n"
     "  python3 -m pip install -r requirements-a2a.txt\n"
-    "注意：A2A 形态要求 Python >= 3.10（当前 {}），其余形态不受影响。"
+    f"注意：A2A 形态要求 {PYTHON_REQUIREMENT}（当前 {{}}），其余形态不受影响。"
 )
-
-MIN_PYTHON = (3, 10)
 
 
 class A2AUnavailable(RuntimeError):

@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from .a2a_sdk import A2AUnavailable, available
+from .a2a_sdk import A2AUnavailable, PYTHON_REQUIREMENT, available
 from .markdown import terminal_text
 
 EXIT_UNAVAILABLE = 2
@@ -57,7 +57,7 @@ def _parser() -> argparse.ArgumentParser:
 def _doctor() -> int:
     ok, reason = available()
     print("A2A 依赖检查")
-    print(f"  Python: {sys.version.split()[0]}（要求 >= 3.10）")
+    print(f"  Python: {sys.version.split()[0]}（要求 {PYTHON_REQUIREMENT}）")
     if not ok:
         print("  状态: ✗ 不可用")
         print(reason)

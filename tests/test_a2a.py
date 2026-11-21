@@ -8,7 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -282,6 +282,56 @@ class ReadOnlyModeTests(_ExecutorLoopMixin, unittest.TestCase):
 class ClientHelperTests(unittest.TestCase):
     """客户端纯函数：不依赖 SDK，但必须跨版本稳定。"""
 
+    def test_waiting_task_shows_its_current_question_even_with_earlier_artifacts(self):
+        def text_part(text):
+            return SimpleNamespace(text=text, HasField=lambda field: field == "text")
+
+        message = SimpleNamespace(parts=[text_part("本轮问题")])
+        task = SimpleNamespace(id="t1", context_id="c1",
+                               artifacts=[SimpleNamespace(parts=[text_part("旧报告")])],
+                               status=SimpleNamespace(state=1, message=message,
+                                                      HasField=lambda f: f == "message"),
+                               HasField=lambda f: f == "status")
+
+        events = [SimpleNamespace(task=task, HasField=lambda f: f == "task")]
+
+        async def send_message(_request):
+            for event in events:
+                yield event
+
+        import_client = mock.AsyncMock(return_value=SimpleNamespace(send_message=send_message))
+        symbols = SimpleNamespace(httpx=SimpleNamespace(AsyncClient=lambda **_: mock.AsyncMock(),
+                                                         URL=mock.Mock()),
+                                  create_client=import_client, ClientConfig=lambda **kw: kw)
+        states = {1: "TASK_STATE_INPUT_REQUIRED", 2: "TASK_STATE_WORKING"}
+        pb = SimpleNamespace(Message=SimpleNamespace, ROLE_USER=1, SendMessageRequest=SimpleNamespace,
+                             TaskState=SimpleNamespace(Name=states.__getitem__))
+        with mock.patch.object(a2a_client, "client_symbols", return_value=symbols), \
+                mock.patch.object(a2a_client, "sdk", return_value=SimpleNamespace(
+                    pb=pb, ph=SimpleNamespace(new_text_part=text_part))):
+            result = a2a_client.send("http://example.invalid", "检查")
+            message.parts = []
+            with self.assertRaisesRegex(RuntimeError, "未提供文本问题"):
+                a2a_client.send("http://example.invalid", "检查")
+            task.status.state = 2  # A working task with the old artifact, followed by a status-only update.
+            update = SimpleNamespace(task_id="t1\x1b[0m", context_id="c1\nfixture-opaque", status=SimpleNamespace(
+                state=1, message=SimpleNamespace(parts=[]), HasField=lambda _: False))
+            events.append(SimpleNamespace(status_update=update, HasField=lambda f: f == "status_update"))
+            with mock.patch("sys.stdin.isatty", return_value=True), \
+                    mock.patch("builtins.input", return_value="") as prompt, \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err:
+                self.assertEqual(a2a_cli.cli(["call", "http://example.invalid", "检查",
+                                             "--token", "fixture-opaque"]), 1)
+            prompt.assert_not_called()
+            self.assertIn("未提供文本问题", err.getvalue())
+            self.assertIn("task_id='t1", err.getvalue())
+            self.assertIn("context_id='c1", err.getvalue())
+            self.assertEqual(len(err.getvalue().splitlines()), 1)
+            self.assertNotIn("\x1b", err.getvalue())
+            self.assertNotIn("fixture-opaque", err.getvalue())
+        self.assertTrue(result["needs_input"])
+        self.assertEqual(result["text"], "本轮问题")
+
     def test_base_url_ipv4(self):
         self.assertEqual(a2a_server.base_url("127.0.0.1", 8080), "http://127.0.0.1:8080")
 
@@ -342,7 +392,13 @@ class SdkAvailabilityTests(unittest.TestCase):
 
     def test_install_hint_mentions_requirements_file(self):
         self.assertIn("requirements-a2a.txt", a2a_sdk.INSTALL_HINT)
-        self.assertIn("3.10", a2a_sdk.INSTALL_HINT)
+        self.assertIn("3.11", a2a_sdk.INSTALL_HINT)
+        with mock.patch.object(sys, "version_info", (3, 10)), \
+                mock.patch.object(a2a_sdk, "_cache", None), \
+                mock.patch.object(a2a_sdk, "_import_all") as load:
+            with self.assertRaisesRegex(a2a_sdk.A2AUnavailable, "3.11"):
+                a2a_sdk.sdk()
+            load.assert_not_called()
 
     @unittest.skipUnless(a2a_sdk.available()[0], "未安装 a2a-sdk")
     def test_sdk_exposes_expected_symbols(self):
