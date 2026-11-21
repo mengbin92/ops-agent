@@ -1461,6 +1461,25 @@ def _snapshot_file_into(d: Path, path_str: str, items: list) -> None:
     })
 
 
+def _kill_process_group(process: subprocess.Popen) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError as denied:
+        # macOS can return EPERM while the last member is exiting. Verify the
+        # whole group is gone before preserving the original capture error.
+        try:
+            process.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            raise denied
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return
+        raise denied
+
+
 def run_shell(cmd: str, timeout: float, env: dict | None = None, *,
               max_output_bytes: int | None = None) -> subprocess.CompletedProcess:
     """超时终止整个进程组，避免 shell 退出后子进程继续变更。
@@ -1481,10 +1500,7 @@ def run_shell(cmd: str, timeout: float, env: dict | None = None, *,
         try:
             stdout, stderr = process.communicate(timeout=timeout)
         except BaseException:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            _kill_process_group(process)
             process.communicate()
             raise
         return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
@@ -1521,10 +1537,7 @@ def capture_read_output(argv: list[str], timeout: float, max_bytes: int, *,
                         key.data.extend(chunk)
             code = process.wait(timeout=max(0, deadline - time.monotonic()))
         except BaseException:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            _kill_process_group(process)
             raise
     return subprocess.CompletedProcess(argv, code, bytes(stdout), bytes(stderr))
 
@@ -2060,7 +2073,8 @@ def exec_change(
                     execution.finish(rec["id"], "aborted", error=output, phase="snapshot")
                     return 3, None, output
             execution.update(rec["id"], phase="authorize")
-            if classify(cmd)[0] != "R0":
+            read_only = classify(cmd)[0] == "R0"
+            if not read_only:
                 # 只有需要审批的变更才消耗次数：R0 只读命令没有戳，也不该被要求有。
                 # 剩余次数只对审批路径有意义，consume_stamp 的审计里已留痕。
                 if consume_stamp(cmd, target, env, snapshot_files=snapshot_files,
@@ -2074,8 +2088,9 @@ def exec_change(
                     return 2, sid, output
             execution.update(rec["id"], phase="exec")
             dispatched = True   # 从这一刻起命令可能已经生效
-            exit_code, status, output, err = run_change(cmd, timeout)
-            if sid is None and classify(cmd)[0] != "R0":
+            capture = {"max_output_bytes": READ_OUTPUT_LIMIT} if read_only else {}
+            exit_code, status, output, err = run_change(cmd, timeout, **capture)
+            if sid is None and not read_only:
                 # 变更没带任何回滚材料：明说，别让人误以为 ops_rollback 能救
                 output += ("\n[opsx] 注意：本次变更没有任何快照（未声明 snapshot_files/"
                            "snapshot_cmds），无自动回滚点；如需回滚只能按命令语义人工恢复。")
@@ -2104,14 +2119,15 @@ def exec_change(
     return exit_code, sid, output
 
 
-def _run_change(cmd: str, timeout: int) -> tuple[int, str, str, str | None]:
+def _run_change(cmd: str, timeout: int, *,
+                max_output_bytes: int | None = None) -> tuple[int, str, str, str | None]:
     """执行并归类结果，返回 (exit_code, 状态, 输出, 错误说明)。
 
     本机超时能 killpg 终止进程组，所以状态是 failed（明确失败）；远程超时不能
     确认远端是否还在跑，由 remote 那条路径判 unknown。
     """
     try:
-        r = run_shell(cmd, timeout=timeout)
+        r = run_shell(cmd, timeout=timeout, max_output_bytes=max_output_bytes)
         output = redact(r.stdout + (("\n[stderr]\n" + r.stderr) if r.stderr.strip() else ""))
         if r.returncode < 0:
             return (r.returncode, "unknown",
@@ -2123,5 +2139,5 @@ def _run_change(cmd: str, timeout: int) -> tuple[int, str, str, str | None]:
         return (4, "failed",
                 f"[opsx] 超时：命令超过 {timeout}s 未结束，已终止进程组",
                 f"超时 {timeout}s，进程组已终止")
-    except OSError as e:
+    except (OSError, OpsxError) as e:
         return 1, "failed", redact(f"[opsx] 执行失败: {e}"), f"{type(e).__name__}: {e}"

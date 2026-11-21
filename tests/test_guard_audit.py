@@ -27,6 +27,44 @@ class GuardAuditTest(unittest.TestCase):
         self.assertIsNone(core.check_snapshot_declaration(
             cmd, None, [], [("echo snapshot", "status")]))
 
+    def test_readonly_exec_respects_capture_limit_locally_and_remotely(self):
+        core._ensure_state_dir()
+        (core.STATE_DIR / "targets.json").write_text('{"test": {"host": "test.invalid"}}')
+        with mock.patch.object(core, "READ_OUTPUT_LIMIT", 4), \
+                mock.patch.object(remote, "ssh_argv",
+                                  side_effect=lambda name, cmd: ["/bin/sh", "-c", cmd]):
+            for target in (None, "test"):
+                with self.subTest(target=target):
+                    command = "echo normal"
+                    code, _, output = (remote.exec_change(target, command) if target
+                                       else core.exec_change(command))
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("上限", output)
+                    self.assertEqual(execution.find_latest(command, target)["status"], "failed")
+
+    def test_resolution_is_idempotent_and_rejects_conflicting_observations(self):
+        rec = execution.begin("exec", "example")
+        execution.finish(rec["id"], "unknown")
+        first = execution.resolve(rec["id"], "observed-ok", "initial observation")
+        repeated = execution.resolve(rec["id"], "observed-ok", "retry")
+        self.assertEqual(repeated["resolved"], first["resolved"])
+        with self.assertRaisesRegex(core.OpsxError, "已核实"):
+            execution.resolve(rec["id"], "observed-failed")
+        self.assertEqual(execution.get(rec["id"])["resolved"], first["resolved"])
+
+    def test_group_cleanup_distinguishes_exited_leader_from_surviving_group(self):
+        process = mock.Mock(pid=42)
+        for probe in (ProcessLookupError(), None):
+            with self.subTest(group_gone=probe is not None), mock.patch.object(
+                    os, "killpg", side_effect=[PermissionError(), probe]) as killpg:
+                if probe is None:
+                    with self.assertRaises(PermissionError):
+                        core._kill_process_group(process)
+                else:
+                    core._kill_process_group(process)
+                self.assertEqual(killpg.call_args_list,
+                                 [mock.call(42, core.signal.SIGKILL), mock.call(42, 0)])
+
     def test_reapproved_snapshot_plan_must_still_match_at_consumption(self):
         cmd = "printf example"
         source = self.root / "example.conf"

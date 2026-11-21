@@ -429,8 +429,8 @@ class _ExecTransport:
     def write_meta(self, d: Path, sid: str, items: list) -> None:
         _write_meta(d, sid, self.name, items)
 
-    def run_change(self, cmd: str, timeout: int) -> tuple[int, str, str, str | None]:
-        return _run_remote_change(self.name, cmd, timeout)
+    def run_change(self, cmd: str, timeout: int, **capture: int) -> tuple[int, str, str, str | None]:
+        return _run_remote_change(self.name, cmd, timeout, **capture)
 
 
 def exec_change(name: str, cmd: str, snapshot_files: list[str] | None = None,
@@ -456,16 +456,16 @@ def exec_change(name: str, cmd: str, snapshot_files: list[str] | None = None,
                                 transport=_ExecTransport(name, timeout))
 
 
-def _run_remote_change(name: str, cmd: str, timeout: int) -> tuple[int, str, str, str | None]:
+def _run_remote_change(name: str, cmd: str, timeout: int, **capture: int) -> tuple[int, str, str, str | None]:
     """执行并归类结果，返回 (exit_code, 状态, 输出, 错误说明)。"""
     try:
-        r = _ssh(name, cmd, timeout=timeout)
+        r = _ssh(name, cmd, timeout=timeout, **capture)
     except subprocess.TimeoutExpired:
         return (4, "unknown",
                 f"[opsx] 超时：远程命令超过 {timeout}s 未结束，SSH 已终止，远端状态需确认",
                 f"远程执行超时 {timeout}s，远端可能仍在执行")
-    except RemoteError as e:
-        # ssh 客户端本身起不来：命令一定没下发，可以判 failed
+    except (RemoteError, core.OpsxError) as e:
+        # SSH 启动失败，或只读命令超出采集上限。
         return 1, "failed", core.redact(f"[opsx] 远程执行失败: {e}"), str(e)
     output = core.redact(_text(r))
     if r.returncode == 255 or r.returncode < 0:

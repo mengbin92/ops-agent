@@ -444,6 +444,11 @@ def resolve(execution_id: str, outcome: str, note: str = "") -> dict:
         if rec.get("status") != "unknown":
             raise core.OpsxError(
                 f"{execution_id} 当前状态是 {rec.get('status')}，只有 unknown 需要核实")
+        if rec["resolved"]:
+            if rec["resolved"]["outcome"] == outcome:
+                return rec
+            raise core.OpsxError(
+                f"{execution_id} 已核实为 {rec['resolved']['outcome']}，不能覆盖为 {outcome}")
         rec["resolved"] = {"outcome": outcome, "note": core.redact(str(note))[:300],
                            "at": core_iso(time.time())}
         _write(rec)
