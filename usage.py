@@ -135,7 +135,7 @@ def _backup_corrupt(path: Path, error: str) -> None:
     让服务自动恢复比永久卡死更符合个人运维场景。
     """
     try:
-        backup = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+        backup = path.with_name(f"{path.name}.corrupt-{int(time.time())}-{uuid.uuid4().hex}")
         os.replace(path, backup)
     except OSError:
         backup = None
@@ -152,15 +152,19 @@ def _backup_corrupt(path: Path, error: str) -> None:
 def _load_state(strict: bool = False) -> dict:
     """strict=True（预算判定路径）时损坏即抛 OpsxError：熔断不能 fail-open。
 
-    strict=False（record 旁路）时退回空状态：记账可以丢，不能反过来影响调用。
-    损坏文件改名备份一次（.corrupt-<ts>），并写事件——否则"计数清零"无痕发生。
+    strict=False 仅供展示；所有读改写均使用 strict=True。
+    损坏文件改名备份（.corrupt-*），并写事件——否则"计数清零"无痕发生。
     """
     path = _state_file()
-    if not path.exists():
-        return {"version": 1, "days": {}}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+    except FileNotFoundError:
+        return {"version": 1, "days": {}}
+    except OSError as e:
+        if strict:
+            raise core.OpsxError(f"usage-state.json 读取失败: {e}") from e
+        return {"version": 1, "days": {}}
+    except (ValueError, RecursionError) as e:
         if strict:
             _backup_corrupt(path, str(e)[:200])
         return {"version": 1, "days": {}}
@@ -245,7 +249,7 @@ def mark_budget_alerted() -> bool:
     并发进程的整文件覆盖丢失（那会让同一天告警重复刷屏）。
     """
     with _state_lock():
-        state = _load_state()
+        state = _load_state(strict=True)
         today_key = _day_key()
         if state.get("budget_alerted_day") == today_key:
             return False

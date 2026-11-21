@@ -39,6 +39,29 @@ class StateAuditTests(unittest.TestCase):
         usage.record("next-model", 1, 2)
         self.assertEqual([row["model"] for row in usage.recent(1)], ["next-model"])
 
+    def test_transient_read_error_preserves_exhausted_budget(self):
+        usage.save_budget({"daily_calls": 1})
+        self.assertIsNone(usage.reserve_call()[1])
+        path = self.state / "usage-state.json"
+        before = path.read_bytes()
+        for action in (usage.today, usage.mark_budget_alerted):
+            with self.subTest(action=action.__name__):
+                with patch.object(Path, "read_text", side_effect=OSError("read failed")):
+                    with self.assertRaises(core.OpsxError):
+                        action()
+                self.assertEqual(path.read_bytes(), before)
+                self.assertIsNotNone(usage.reserve_call()[1])
+
+    def test_quarantine_preserves_each_corrupt_budget_state(self):
+        path = self.state / "usage-state.json"
+        with patch.object(usage.time, "time", return_value=1000):
+            for original in ("bad first state", "bad replacement"):
+                path.write_text(original)
+                with self.assertRaises(core.OpsxError):
+                    usage.today()
+        self.assertEqual({p.read_text() for p in self.state.glob("usage-state.json.corrupt-*")},
+                         {"bad first state", "bad replacement"})
+
     def test_audit_after_interrupted_write_is_a_separate_record(self):
         path = self.state / "audit.jsonl"
         path.write_bytes(b'{"unfinished":')
