@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,6 +12,31 @@ from agent import logscan, tools
 
 
 class LogScanAuditTests(unittest.TestCase):
+    def test_logscan_redacts_before_grouping_and_truncating(self):
+        credential = "privateFixtureWord123"
+        line = "ERROR " + "x" * 180 + " " + credential
+        with patch.dict(os.environ, {"OPSAGENT_API_KEY": credential}):
+            for pattern in (None, "ERROR"):
+                with self.subTest(pattern=pattern):
+                    report = logscan.scan_with_timeout([line, line], top=1,
+                                                       pattern=pattern, timeout=3)
+                    group, = report["groups"]
+                    self.assertEqual(group["count"], 2)
+                    self.assertEqual(len(group["samples"]), 1)
+                    self.assertIn(core.REDACTED, group["skeleton"])
+                    self.assertNotIn("privateFi", logscan.format_report("file", report))
+
+    def test_combined_access_logs_use_status_field_and_request_time(self):
+        request = '127.0.0.1 - - [27/Oct/2026:14:21:00 +0800] "GET / HTTP/1.1" '
+        report = logscan.scan([request + '200 502 "-" "client"',
+                               request + '503 200 "-" "client"'])
+        self.assertEqual(report["time_parse_rate"], 1)
+        self.assertEqual(report["buckets"], {"27/Oct/2026:14:20": {"kw": 1}})
+        group, = report["groups"]
+        self.assertEqual(group["first_line"], 2)
+        self.assertEqual(logscan.scan(["upstream returned HTTP 503"])["group_total"], 1)
+        self.assertEqual(logscan.scan(["gateway replied 502 Bad Gateway"])["group_total"], 1)
+
     def test_nginx_time_buckets_keep_hour_and_round_minute(self):
         report = logscan.scan(["[27/Oct/2026:14:21:00 +0800] ERROR worker failed",
                                "[27/Oct/2026:14:36:00 +0800] ERROR worker failed"])

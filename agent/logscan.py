@@ -37,14 +37,15 @@ _KEYWORDS = re.compile(
     r"exception|traceback|failed|failure|timeout|timed out|refused|denied|"
     r"\boom\b|out of memory|unreachable|reset by peer|no such file|"
     r"corrupt|invalid|mismatch|cannot|unable to|"
-    r"\bexit(?:ed)?\s+(?:code\s+)?[1-9]\d*\b|"
-    r"(?<=[ \"'])5\d\d(?=[ \"'])",          # nginx access 里的 5xx 状态码
+    r"\bexit(?:ed)?\s+(?:code\s+)?[1-9]\d*\b",
     re.I)
+_HTTP_5XX = re.compile(r"""(?:^|[\s"'])5\d\d(?=$|[\s"'])""")
+_ACCESS_STATUS = re.compile(r'\]\s+"(?:[^"\\]|\\.)*"\s+(\d{3})(?=\s|$)')
 
 # 行首时间戳：能解析出时间就做时间桶分布，解析不了退化为行号区间
 _TS_PATTERNS = [
     re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:)([0-5]\d)"),          # ISO / journalctl / docker
-    re.compile(r"^\[(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:)([0-5]\d)"),            # nginx [27/Oct/2026:14:21
+    re.compile(r"^(?:\S+ \S+ \S+ )?\[(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:)([0-5]\d)"),  # nginx
     re.compile(r"^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:)([0-5]\d)"),      # syslog Oct 27 14:21
 ]
 _BUCKET_MINUTES = 10
@@ -70,6 +71,14 @@ def _level_of(line: str) -> str | None:
     return None
 
 
+def _has_http_error(line: str) -> bool:
+    if not _HTTP_5XX.search(line):
+        return False
+    # 访问日志有独立的状态字段；其他诊断文本保留对独立 5xx 数字的识别。
+    status = _ACCESS_STATUS.search(line)
+    return status is None or status[1].startswith("5")
+
+
 def _timestamp_bucket(line: str) -> str | None:
     for pat in _TS_PATTERNS:
         m = pat.match(line)
@@ -93,6 +102,7 @@ def scan(lines, *, top: int = DEFAULT_TOP, pattern: str | None = None,
     返回 {source 无关的} 统计、时间桶、可疑聚类；partial=True 表示时间预算内
     未扫完（结果有偏，必须如实报告）。
     """
+    import core
     focus = None
     if pattern:
         focus = re.compile(pattern, re.I)
@@ -125,7 +135,7 @@ def scan(lines, *, top: int = DEFAULT_TOP, pattern: str | None = None,
         level = _level_of(line)
         if level:
             level_counts[level] += 1
-        interesting = level in _INTERESTING_LEVELS or bool(_KEYWORDS.search(line))
+        interesting = level in _INTERESTING_LEVELS or _KEYWORDS.search(line) or _has_http_error(line)
         if not interesting:
             continue
         bucket_key = bucket or f"lines~{total // 50000 * 50000}"
@@ -133,7 +143,9 @@ def scan(lines, *, top: int = DEFAULT_TOP, pattern: str | None = None,
             bucket_counts.setdefault(bucket_key, Counter())[level or "kw"] += 1
         else:
             buckets_capped = True
-        key = (level or "kw", _skeleton(line))
+        # 脱敏必须早于替换数字和截断，否则半截凭据无法再按原值识别。
+        safe_line = core.redact(line)
+        key = (level or "kw", _skeleton(safe_line))
         g = groups.get(key)
         if g is None and len(groups) >= GROUP_LIMIT:
             # 全唯一行输入：不再新建聚类（已有聚类继续累计），防止 groups 无界
@@ -147,8 +159,9 @@ def scan(lines, *, top: int = DEFAULT_TOP, pattern: str | None = None,
         g["count"] += 1
         g["last_line"] = total
         g["last_ts"] = bucket
-        if len(g["samples"]) < 2 and line not in g["samples"]:
-            g["samples"].append(line[:SAMPLE_LEN])
+        sample = safe_line[:SAMPLE_LEN]
+        if len(g["samples"]) < 2 and sample not in g["samples"]:
+            g["samples"].append(sample)
 
     ranked = sorted(groups.values(),
                     key=lambda g: (-g["count"], g["level"] != "error", g["first_line"]))
@@ -278,7 +291,6 @@ def scan_with_timeout(lines: list[str], *, top: int, pattern: str | None,
 
 def format_report(desc: str, report: dict) -> str:
     """聚类报告文本：结论在前、样本在后、附跟进指针；输出本身就有界（Top N × 2 样本）。"""
-    import core  # 延迟导入：样本脱敏与核心库同出口
     out = [f"== logscan: {desc} =="]
     head = (f"扫描 {report['scanned']}/{report['total']} 行"
             f"（时间戳可解析 {report['time_parse_rate']:.0%}）")
@@ -309,7 +321,7 @@ def format_report(desc: str, report: dict) -> str:
             out.append(f"#{i} [{g['level']}] ×{g['count']}  {span}  {loc}")
             out.append(f"   模式: {g['skeleton']}")
             for sample in g["samples"]:
-                out.append(f"   样本: {core.redact(sample)}")
+                out.append(f"   样本: {sample}")
     else:
         out.append("未发现错误级别/关键词命中。注意：粗筛只覆盖级别与关键词规则，"
                    "规则外的语义异常仍需针对性复核。")
@@ -317,4 +329,6 @@ def format_report(desc: str, report: dict) -> str:
 
 
 if __name__ == "__main__":
+    # -I 隔离的正则子进程从本仓库加载与主进程相同的脱敏规则。
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     print(json.dumps(scan(**json.load(sys.stdin.buffer))))
