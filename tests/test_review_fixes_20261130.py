@@ -126,5 +126,51 @@ class RemoteEnvClassificationTests(_StateMixin, unittest.TestCase):
         self.assertFalse(core.check_stamp("env", "web1"))
 
 
+# --------------------------------------------------------------- S2
+# 审批后的变更命令子进程曾继承 OPSAGENT_API_KEY / SMTP 密码明文。
+
+class ChildEnvironmentTests(_StateMixin, unittest.TestCase):
+    def test_run_shell_drops_agent_secrets_in_shell_wrappers(self):
+        with patch.dict(os.environ, SECRET_ENV):
+            for cmd in ("env", "sh -c 'env'", "env | sort", "/bin/sh -c 'env'"):
+                with self.subTest(cmd=cmd):
+                    r = core.run_shell(cmd, 10)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(_sentinels(r.stdout + r.stderr), [])
+                    self.assertNotIn("OPSAGENT_API_KEY=", r.stdout)
+                    self.assertNotIn("OPSAGENT_SMTP_PASSWORD=", r.stdout)
+
+    def test_printenv_confirms_variables_are_absent(self):
+        """不是"值被脱敏"，而是子进程环境里根本没有这两个变量。"""
+        with patch.dict(os.environ, SECRET_ENV):
+            self.assertTrue(all(os.environ.get(k) for k in SECRET_ENV), "前提：父进程环境里有哨兵")
+            r = core.run_shell(
+                "printenv OPSAGENT_API_KEY OPSAGENT_SMTP_PASSWORD; echo rc=$?", 10)
+        self.assertEqual(r.stdout.strip(), "rc=1")
+
+    def test_run_shell_keeps_ordinary_environment(self):
+        with patch.dict(os.environ, {"REVIEW_FIXTURE_VAR": "kept"}):
+            r = core.run_shell("printf '%s' \"$REVIEW_FIXTURE_VAR\"", 10)
+        self.assertEqual(r.stdout, "kept")
+
+    def test_run_shell_with_explicit_env_also_drops_secrets(self):
+        with patch.dict(os.environ, SECRET_ENV):
+            r = core.run_shell("env", 10, env=dict(os.environ))
+        self.assertEqual(_sentinels(r.stdout), [])
+        self.assertNotIn("OPSAGENT_API_KEY", r.stdout)
+
+    def test_approved_change_command_never_sees_agent_secrets(self):
+        """走真实审批 + exec_change 全链路：被批准的脚本拿到的是干净的子进程环境。"""
+        cmd = "sh -c 'printenv OPSAGENT_API_KEY OPSAGENT_SMTP_PASSWORD; echo rc=$?'"
+        self.assertNotEqual(core.classify(cmd)[0], "R0")
+        with patch.dict(os.environ, SECRET_ENV):
+            core.approve(cmd, ttl_seconds=60)
+            code, _, output = core.exec_change(cmd, timeout=20, actor="review")
+        self.assertEqual(code, 0, output)
+        self.assertIn("rc=1", output, "printenv 找不到这两个变量")
+        self.assertEqual(_sentinels(output), [])
+        self.assertNotIn("OPSAGENT_API_KEY", output)
+
+
 if __name__ == "__main__":
     unittest.main()

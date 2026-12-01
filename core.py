@@ -1507,18 +1507,23 @@ def run_shell(cmd: str, timeout: float, env: dict | None = None, *,
               max_output_bytes: int | None = None) -> subprocess.CompletedProcess:
     """超时终止整个进程组，避免 shell 退出后子进程继续变更。
 
-    env 缺省继承当前进程环境。kubectl diff 只使用内置差异命令。"""
+    env 缺省继承当前进程环境。agent 自身的凭据（SECRET_ENV_KEYS）在任何路径都不
+    进子进程：只读路径靠 capture_read_output 剔除，但审批后的变更命令走的是另一条
+    分支，曾把 OPSAGENT_API_KEY / SMTP 密码原样交给被批准的脚本。剔除放在这里统一做。
+    kubectl diff 只使用内置差异命令。"""
+    child_env = dict(os.environ if env is None else env)
+    for key in SECRET_ENV_KEYS:
+        child_env.pop(key, None)
     if is_kubectl_diff(cmd):
-        env = dict(os.environ if env is None else env)
-        env.pop("KUBECTL_EXTERNAL_DIFF", None)
+        child_env.pop("KUBECTL_EXTERNAL_DIFF", None)
     if max_output_bytes is not None:
         result = capture_read_output(["/bin/sh", "-c", cmd], timeout, max_output_bytes,
-                                     env=env, merge_stderr=False)
+                                     env=child_env, merge_stderr=False)
         return subprocess.CompletedProcess(cmd, result.returncode,
                                            result.stdout.decode("utf-8", "replace"),
                                            result.stderr.decode("utf-8", "replace"))
     with subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, encoding="utf-8", errors="replace", env=env,
+                          text=True, encoding="utf-8", errors="replace", env=child_env,
                           start_new_session=True) as process:
         try:
             stdout, stderr = process.communicate(timeout=timeout)
