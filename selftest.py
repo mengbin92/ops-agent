@@ -2162,15 +2162,29 @@ def test_schedule_memory_and_readonly_context():
 def test_schedule_tool_and_lock():
     from agent import schedule, tools as agent_tools
     (core.STATE_DIR / "schedules.json").unlink(missing_ok=True)
-    ctx = agent_tools.ToolContext()
+    # add/remove/pause/resume 需要人工确认：这里给出一个总是批准的通道
+    questions = []
+    ctx = agent_tools.ToolContext(ask_user=lambda q: questions.append(q) or "yes")
+    # 没有确认通道 / 用户拒绝：不写入
+    assert "拒绝" in agent_tools.dispatch("schedule", {"action": "add", "prompt": "x",
+                                                       "every_seconds": 3600},
+                                          agent_tools.ToolContext())
+    assert "拒绝" in agent_tools.dispatch("schedule", {"action": "add", "prompt": "x",
+                                                       "every_seconds": 3600},
+                                          agent_tools.ToolContext(ask_user=lambda q: "no"))
+    assert schedule.list_entries() == []
     out = agent_tools.dispatch("schedule", {"action": "add", "prompt": "每日磁盘巡检",
                                             "every_seconds": 3600}, ctx)
     assert "已添加" in out and "sch-" in out
+    assert "每日磁盘巡检" in questions[-1] and "3600" in questions[-1], '确认框须展示完整任务'
     assert "每日磁盘巡检" in agent_tools.dispatch("schedule", {"action": "list"}, ctx)
     entry = schedule.list_entries()[0]
     assert "已删除" in agent_tools.dispatch("schedule", {"action": "remove", "id": entry["id"]}, ctx)
+    assert entry["id"] in questions[-1] and "每日磁盘巡检" in questions[-1]
     assert agent_tools.dispatch("schedule", {"action": "list"}, ctx).startswith("(无定时任务")
+    # 参数错误先于确认报出（不必等用户批准后才发现）
     assert "二选一" in agent_tools.dispatch("schedule", {"action": "add", "prompt": "x"}, ctx)
+    assert len(questions) == 2
     if schedule.fcntl is not None:  # 同一文件第二个锁拿不到（双守护/双 cron 不会并发）
         with schedule._locked("schedules.lock", block=False) as first:
             assert first is True
@@ -2752,8 +2766,15 @@ def test_memory_tool_and_system_injection():
     # 无记忆时 system prompt 原样
     assert loop._default_system() == loop.SYSTEM_PROMPT
     ctx = agent_tools.ToolContext()
+    # 记入长期记忆需要人工确认：没有通道 / 用户拒绝都不写
+    assert "拒绝" in agent_tools.dispatch("remember", {"text": "x"}, ctx)
+    assert "拒绝" in agent_tools.dispatch("remember", {"text": "x"},
+                                          agent_tools.ToolContext(ask_user=lambda q: "no"))
+    assert not p.exists()
+    questions = []
+    ctx = agent_tools.ToolContext(ask_user=lambda q: questions.append(q) or "yes")
     out = agent_tools.dispatch("remember", {"text": "db-01 的 5432 是只读备库"}, ctx)
-    assert "已记录" in out
+    assert "已记录" in out and "db-01 的 5432 是只读备库" in questions[-1]
     system = loop._default_system()
     assert "db-01" in system and "长期记忆" in system
     # 只读上下文（子代理/定时任务）不可用 remember
@@ -4098,7 +4119,10 @@ def test_schedule_pause_resume():
     from agent import schedule, tools as agent_tools
     _clean_schedules()
     entry = schedule.add("巡检", every_seconds=3600)
-    ctx = agent_tools.ToolContext()
+    ctx = agent_tools.ToolContext(ask_user=lambda q: "yes")   # pause/resume 需要确认
+    assert "拒绝" in agent_tools.dispatch("schedule", {"action": "pause", "id": entry["id"]},
+                                          agent_tools.ToolContext())
+    assert schedule.list_entries()[0]["enabled"] is True, '未确认不得暂停'
     out = agent_tools.dispatch("schedule", {"action": "pause", "id": entry["id"]}, ctx)
     assert "已暂停" in out
     items = schedule.list_entries()

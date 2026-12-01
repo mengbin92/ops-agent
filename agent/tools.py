@@ -89,6 +89,35 @@ def _confirm(ctx: ToolContext, question: str, key: tuple) -> str | None:
     return None
 
 
+_YES = frozenset({"确认执行", "确认", "yes", "y"})
+
+
+def _confirm_write(ctx: ToolContext, event: str, question: str, key: tuple,
+                   **audit_fields) -> str | None:
+    """持久状态类写操作（定时任务、长期记忆）的人工确认。
+
+    返回 None 表示已批准；否则返回给模型的拒绝说明。没有确认通道时一律拒绝：
+    这两类操作此前免确认，一条被注入的指令就能让 agent 给自己排一个每天跑的无人
+    值守任务，或往长期记忆里写一条之后每轮都进 system prompt 的"事实"。
+    """
+    def denied(reason: str) -> str:
+        try:
+            core.audit(event + "-deny", reason=reason, **audit_fields)
+        except OSError:  # 审计写失败不改变拒绝这一安全方向的结果
+            pass
+        if reason == "no-confirm-channel":
+            return ("[opsx 拒绝] 该操作会改变持久状态，需要人工确认；"
+                    "当前形态没有确认通道，未做任何改动。")
+        return "[opsx 拒绝] 用户未批准，未做任何改动。"
+
+    if not _can_confirm(ctx):
+        return denied("no-confirm-channel")
+    answer = _confirm(ctx, question, key)
+    if not isinstance(answer, str) or answer.strip().casefold() not in _YES:
+        return denied("user-declined")
+    return None
+
+
 def _schema(name, description, properties, required):
     return {
         "type": "function",
@@ -844,21 +873,50 @@ def _schedule(args: dict, ctx: ToolContext) -> str:
         if action == "list":
             return schedule_mod.format_list()
         if action == "add":
-            entry = schedule_mod.add(args.get("prompt") or "",
-                                     every_seconds=args.get("every_seconds"),
-                                     daily=args.get("daily"),
-                                     timeout_seconds=args.get("timeout_seconds"))
+            every, daily, timeout = (args.get("every_seconds"), args.get("daily"),
+                                     args.get("timeout_seconds"))
+            try:
+                prompt = schedule_mod.validate_add(args.get("prompt") or "", every, daily, timeout)
+            except schedule_mod.ScheduleError as e:
+                return f"[schedule] {e}"
+            question = (f"添加定时任务？\n任务：{prompt}\n"
+                        f"节奏：{f'每隔 {every} 秒' if every is not None else f'每天 {daily}'}\n"
+                        f"单次时间预算：{timeout if timeout is not None else '默认'} 秒\n"
+                        "（无人值守只读运行，写操作会被拒绝）\n"
+                        "输入“确认执行”或 yes 批准，其他回答均拒绝。")
+            refused = _confirm_write(ctx, "schedule", question,
+                                     ("schedule", "add", prompt, every, daily, timeout),
+                                     action="add", prompt=prompt[:200])
+            if refused:
+                return refused
+            entry = schedule_mod.add(prompt, every_seconds=every, daily=daily,
+                                     timeout_seconds=timeout)
             return (f"[schedule] 已添加 {entry['id']}：{schedule_mod.describe(entry)}，"
                     f"下次 {schedule_mod.fmt_ts(entry['next_run'])}"
                     "（无人值守只读运行，写操作会被拒绝）")
-        if action == "remove":
-            entry = schedule_mod.remove(args.get("id") or "")
-            return f"[schedule] 已删除 {entry['id']}"
-        if action == "pause":
-            entry = schedule_mod.pause(args.get("id") or "")
-            return f"[schedule] 已暂停 {entry['id']}（resume 恢复，暂停期不补跑）"
-        if action == "resume":
-            entry = schedule_mod.resume(args.get("id") or "")
+        if action in ("remove", "pause", "resume"):
+            try:  # 先把 id 解析清楚：人确认的是哪一个任务
+                task_id = schedule_mod.resolve_id(args.get("id") or "")
+                entry = next((e for e in schedule_mod.list_entries() if e["id"] == task_id), None)
+            except schedule_mod.ScheduleError as e:
+                return f"[schedule] {e}"
+            if entry is None:
+                return f"[schedule] 没有匹配的任务: {task_id}"
+            verb = {"remove": "删除", "pause": "暂停", "resume": "恢复"}[action]
+            question = (f"{verb}定时任务？\n任务 {task_id}：{entry['prompt']}"
+                        f"（{schedule_mod.describe(entry)}）\n"
+                        "输入“确认执行”或 yes 批准，其他回答均拒绝。")
+            refused = _confirm_write(ctx, "schedule", question, ("schedule", action, task_id),
+                                     action=action, id=task_id)
+            if refused:
+                return refused
+            if action == "remove":
+                entry = schedule_mod.remove(task_id)
+                return f"[schedule] 已删除 {entry['id']}"
+            if action == "pause":
+                entry = schedule_mod.pause(task_id)
+                return f"[schedule] 已暂停 {entry['id']}（resume 恢复，暂停期不补跑）"
+            entry = schedule_mod.resume(task_id)
             return (f"[schedule] 已恢复 {entry['id']}，下次 "
                     f"{schedule_mod.fmt_ts(schedule_mod._run_time(entry))}")
         if action == "runs":
@@ -904,9 +962,15 @@ def _goal(args: dict, ctx: ToolContext) -> str:
 
 def _remember(args: dict, ctx: ToolContext) -> str:
     try:
-        entry = memory_mod.add(args.get("text") or "")
+        text = memory_mod.validate(args.get("text") or "")
     except memory_mod.MemoryError as e:
         return f"[记忆] {e}"
+    question = (f"记入长期记忆？\n{text}\n（之后每轮自动加载；过时条目可手动删除）\n"
+                "输入“确认执行”或 yes 批准，其他回答均拒绝。")
+    refused = _confirm_write(ctx, "memory", question, ("remember", text), chars=len(text))
+    if refused:
+        return refused
+    entry = memory_mod.add(text)
     return (f"[记忆] 已记录：{entry.splitlines()[0]}"
             f"（之后每轮自动加载；文件 {memory_mod.path()}，过时条目可手动删除）")
 
@@ -1031,7 +1095,8 @@ REGISTRY: dict[str, dict] = {
                           "定时巡检：list 查看；add 添加（every_seconds 或 daily 'HH:MM' 二选一，"
                           "timeout_seconds 是整任务时间预算，默认 900s）；pause/resume 暂停/恢复"
                           "（暂停期不补跑）；runs 查看运行历史（含中断/错过的执行）；"
-                          "remove 删除。任务 id 可用唯一前缀。",
+                          "remove 删除。任务 id 可用唯一前缀。add/remove/pause/resume "
+                          "需要用户确认（确认框会展示完整任务内容）。",
                           {"action": {"type": "string",
                                       "enum": ["list", "runs", "add", "remove", "pause", "resume"]},
                            "prompt": {"type": "string", "description": "巡检指令（无人值守、只读）"},
@@ -1065,7 +1130,8 @@ REGISTRY: dict[str, dict] = {
         "schema": _schema("remember",
                           "记入长期记忆（跨会话自动加载）：确认过的主机事实（OS/服务清单/已排除项）、"
                           "用户偏好、环境约定。只记结论（不超过 500 字符）；一次性状态不要记。"
-                          "写法约定：`主机: 属性 = 值`、依赖记 `X depends_on Y`，同类事实用词一致。",
+                          "写法约定：`主机: 属性 = 值`、依赖记 `X depends_on Y`，同类事实用词一致。"
+                          "写入前需要用户确认。",
                           {"text": {"type": "string", "description": "要记住的事实结论"}},
                           ["text"]),
         "handler": _remember, "read_only": False,

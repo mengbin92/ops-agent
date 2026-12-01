@@ -31,8 +31,8 @@ def path() -> Path:
     return core.STATE_DIR / "memory.md"
 
 
-def add(text: str) -> str:
-    """追加一条记忆，返回写入的条目文本。"""
+def validate(text: str) -> str:
+    """add 的入参校验，返回去空白后的文本。单独成函数：agent 工具先校验、再请人确认。"""
     text = (text or "").strip()
     if not text:
         raise MemoryError("记忆内容不能为空")
@@ -40,6 +40,12 @@ def add(text: str) -> str:
         raise MemoryError(f"单条记忆太长（上限 {ENTRY_LIMIT} 字符）：只记结论，不贴输出")
     if core.redact(text) != text:
         raise MemoryError("记忆内容包含密钥/凭据，已拒绝写入：只记结论，不记秘密")
+    return text
+
+
+def add(text: str) -> str:
+    """追加一条记忆，返回写入的条目文本。"""
+    text = validate(text)
     p = path()
     p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     entry = f"- [{time.strftime('%Y-%m-%d')}] " + "\n  ".join(text.splitlines())

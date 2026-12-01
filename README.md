@@ -211,7 +211,9 @@ agent——没有可回答问题的人，因此只读排查，写操作会被守
 就不可用（鉴权失败/断网），规则异常仍然会上报、仍然会通知。
 
 agent 里也可以直接说"每天九点巡检一次"，模型用 `schedule` 工具登记（list / runs / add /
-pause / resume / remove）。每次执行写审计（`schedule-run`，含状态与结论摘要），注册表的
+pause / resume / remove）；add / pause / resume / remove 会先弹出确认框（展示任务内容或
+完整任务 id），用户回答 yes 才生效，没有确认通道的形态一律拒绝。每次执行写审计
+（`schedule-run`，含状态与结论摘要；被拒绝的登记记 `schedule-deny`），注册表的
 增删与 daemon 的推进各有锁，不会丢更新。每次巡检的会话也落在 `~/.ops-agent/sessions/`
 （计入 300 上限），可在 `/resume` 回看。cron 场景记得在环境里带上 `OPSAGENT_API_KEY` /
 `OPSAGENT_BASE_URL`。
@@ -532,6 +534,8 @@ API 完全不可用时 workflow 的规则结果照常产出。
 记录时遵循写法约定——`主机: 属性 = 值`（如 `db-01: OS = Ubuntu 24.04`），依赖关系记
 `服务 X depends_on db-01`，同类事实用同一词汇：召回与将来按主机结构化拆分都靠这份一致性。
 过时条目直接编辑该文件删除即可；记忆与现状冲突时 agent 以现状为准并记录更正。
+`remember` 写入前需要用户确认（确认框展示完整条目；没有确认通道的形态一律拒绝）——
+长期记忆每轮都进 system prompt，不能让一条被注入的指令替自己写入"事实"。
 定时巡检等只读形态不可用 `remember`（无人值守不积累噪声），但能读到已有记忆。
 
 ## 安全边界（W1）
