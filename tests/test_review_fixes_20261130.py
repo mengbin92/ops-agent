@@ -479,5 +479,240 @@ class DiffPreviewTests(unittest.TestCase):
             self.assertEqual(core._head_lines(b"a\nb"), (["a", "b"], False))
 
 
+# --------------------------------------------------------------- P3
+# SDK InMemoryTaskStore 是纯字典无淘汰：终态 task 的 history + artifact 只增不减。
+
+class _FakeStore:
+    """镜像 SDK 1.x 的 InMemoryTaskStore：按 owner（context.user.user_name）分区的字典，无淘汰。"""
+
+    def __init__(self):
+        self.tasks = {"": {}}
+        self._impl = self   # bounded_task_store 从 self._impl.owner_resolver 取 owner 解析器
+        self.owner_resolver = lambda context: getattr(
+            getattr(context, "user", None), "user_name", "")
+
+    async def save(self, task, context):
+        self.tasks.setdefault(self.owner_resolver(context), {})[task.id] = task
+
+    async def get(self, task_id, context):
+        return self.tasks.get(self.owner_resolver(context), {}).get(task_id)
+
+    async def delete(self, task_id, context):
+        self.tasks.get(self.owner_resolver(context), {}).pop(task_id, None)
+
+    async def list(self, params, context):
+        return list(self.tasks.get(self.owner_resolver(context), {}).values())
+
+
+def _fake_sdk():
+    pb = SimpleNamespace(TASK_STATE_WORKING=1, TASK_STATE_COMPLETED=3, TASK_STATE_FAILED=4,
+                         TASK_STATE_CANCELED=5, TASK_STATE_INPUT_REQUIRED=6,
+                         TASK_STATE_REJECTED=7)
+    return SimpleNamespace(pb=pb, InMemoryTaskStore=_FakeStore)
+
+
+def _task(task_id, state):
+    return SimpleNamespace(id=task_id, status=SimpleNamespace(state=state))
+
+
+def _ctx(user_name):
+    return SimpleNamespace(user=SimpleNamespace(user_name=user_name))
+
+
+def _bucket(store, owner=""):
+    return store._finished.get(owner, {})
+
+
+class BoundedTaskStoreTests(unittest.TestCase):
+    def _store(self, max_tasks=3):
+        store = a2a_server.bounded_task_store(_fake_sdk(), max_tasks=max_tasks)
+        return store, store.tasks[""]      # 默认 owner（未认证）的分区
+
+    def test_only_oldest_terminal_tasks_are_evicted(self):
+        store, raw = self._store(3)
+        pb = _fake_sdk().pb
+
+        async def scenario():
+            for i in range(5):
+                await store.save(_task(f"t{i}", pb.TASK_STATE_COMPLETED), None)
+        asyncio.run(scenario())
+        self.assertEqual(sorted(raw), ["t2", "t3", "t4"])
+        self.assertEqual(len(_bucket(store)), 3)
+
+    def test_active_and_awaiting_tasks_are_never_evicted(self):
+        store, raw = self._store(2)
+        pb = _fake_sdk().pb
+
+        async def scenario():
+            await store.save(_task("working", pb.TASK_STATE_WORKING), None)
+            await store.save(_task("awaiting", pb.TASK_STATE_INPUT_REQUIRED), None)
+            for i in range(6):
+                await store.save(_task(f"done{i}", pb.TASK_STATE_FAILED), None)
+        asyncio.run(scenario())
+        self.assertIn("working", raw)
+        self.assertIn("awaiting", raw)
+        self.assertEqual([k for k in raw if k.startswith("done")], ["done4", "done5"])
+
+    def test_get_refreshes_recency(self):
+        store, raw = self._store(2)
+        pb = _fake_sdk().pb
+
+        async def scenario():
+            await store.save(_task("a", pb.TASK_STATE_COMPLETED), None)
+            await store.save(_task("b", pb.TASK_STATE_COMPLETED), None)
+            await store.get("a", None)                      # a 刚被访问过
+            await store.save(_task("c", pb.TASK_STATE_CANCELED), None)
+        asyncio.run(scenario())
+        self.assertEqual(sorted(raw), ["a", "c"])
+
+    def test_terminal_then_active_again_is_not_indexed(self):
+        store, raw = self._store(1)
+        pb = _fake_sdk().pb
+
+        async def scenario():
+            await store.save(_task("x", pb.TASK_STATE_COMPLETED), None)
+            await store.save(_task("x", pb.TASK_STATE_WORKING), None)
+            await store.save(_task("y", pb.TASK_STATE_REJECTED), None)
+            await store.save(_task("z", pb.TASK_STATE_COMPLETED), None)
+        asyncio.run(scenario())
+        self.assertIn("x", raw, "重新进入执行态的 task 不应再按终态淘汰")
+        self.assertNotIn("y", raw)
+        self.assertIn("z", raw)
+
+    def test_delete_removes_index_entry(self):
+        store, _ = self._store(5)
+        pb = _fake_sdk().pb
+
+        async def scenario():
+            await store.save(_task("gone", pb.TASK_STATE_COMPLETED), None)
+            await store.delete("gone", None)
+        asyncio.run(scenario())
+        self.assertNotIn("gone", _bucket(store))
+
+    def test_owner_buckets_are_independent(self):
+        """上限按 owner 计：A 的淘汰不能波及 B 的 task，哪怕两边 task id 相同。"""
+        store, _ = self._store(2)
+        pb = _fake_sdk().pb
+        alice, bob = _ctx("alice"), _ctx("bob")
+
+        async def scenario():
+            # bob 桶：[shared]；alice 桶依次 a0 a1 a2 → a0 出局；shared → a1 出局；a3 → a2 出局
+            await store.save(_task("shared", pb.TASK_STATE_COMPLETED), bob)
+            for i in range(3):
+                await store.save(_task(f"a{i}", pb.TASK_STATE_COMPLETED), alice)
+            await store.save(_task("shared", pb.TASK_STATE_COMPLETED), alice)
+            await store.save(_task("a3", pb.TASK_STATE_FAILED), alice)
+            self.assertIsNone(await store.get("a2", alice))
+            self.assertIsNotNone(await store.get("shared", alice))
+            self.assertIsNotNone(await store.get("shared", bob), "bob 的同名 task 必须还在")
+        asyncio.run(scenario())
+        self.assertEqual(set(store.tasks["alice"]), {"shared", "a3"})
+        self.assertEqual(set(store.tasks["bob"]), {"shared"})
+        self.assertEqual(len(_bucket(store, "alice")), 2)
+        self.assertEqual(len(_bucket(store, "bob")), 1)
+
+    def test_missing_owner_resolver_still_bounds_the_store(self):
+        """SDK 结构变化取不到 owner 解析器时：退回单桶，淘汰仍对同上下文的 task 生效。
+        （解析器本身抛异常的场景到不了这里——super().save 会先抛。）"""
+        store, _ = self._store(2)
+        pb = _fake_sdk().pb
+        whoever = _ctx("whoever")
+
+        async def scenario():
+            with patch.object(store, "_owner_of", None):
+                for i in range(4):
+                    await store.save(_task(f"t{i}", pb.TASK_STATE_COMPLETED), whoever)
+        asyncio.run(scenario())
+        self.assertEqual(sorted(store.tasks["whoever"]), ["t2", "t3"])
+        self.assertEqual(len(_bucket(store)), 2)
+
+    def test_default_bound_matches_constant(self):
+        store = a2a_server.bounded_task_store(_fake_sdk())
+        self.assertIsInstance(store._finished, dict)
+        self.assertGreaterEqual(a2a_server.MAX_TERMINAL_TASKS, 1)
+
+
+class BoundedTaskStoreRealSdkTests(unittest.TestCase):
+    """在装有 a2a-sdk 的环境（CI 的 A2A job）用真实 pb.Task / ServerCallContext 走一遍：
+    终态常量名、owner 解析器位置、基类签名都与 pinned 的 SDK 版本对得上。
+    create_app 的整条装配另由 tests.test_a2a_e2e 起真实服务覆盖。"""
+
+    def setUp(self):
+        try:
+            self.s = a2a_sdk.sdk()
+        except a2a_sdk.A2AUnavailable as e:
+            self.skipTest(f"A2A SDK 不可用：{e}")
+
+    def _ctx(self, user_name=""):
+        from a2a.server.context import ServerCallContext, User
+
+        class Named(User):
+            def __init__(self, name):
+                self._name = name
+
+            @property
+            def is_authenticated(self):
+                return True
+
+            @property
+            def user_name(self):
+                return self._name
+
+        return ServerCallContext(user=Named(user_name))
+
+    def _task(self, task_id, state):
+        s = self.s
+        return s.pb.Task(id=task_id, context_id="ctx", status=s.pb.TaskStatus(state=state))
+
+    def test_real_store_roundtrip_and_eviction(self):
+        s = self.s
+        store = a2a_server.bounded_task_store(s, max_tasks=2)
+        self.assertIsInstance(store, s.InMemoryTaskStore)
+        ctx = self._ctx()
+
+        async def scenario():
+            await store.save(self._task("done-1", s.pb.TASK_STATE_COMPLETED), ctx)
+            await store.save(self._task("waiting", s.pb.TASK_STATE_INPUT_REQUIRED), ctx)
+            await store.save(self._task("done-2", s.pb.TASK_STATE_COMPLETED), ctx)
+            await store.save(self._task("done-3", s.pb.TASK_STATE_FAILED), ctx)
+            self.assertIsNone(await store.get("done-1", ctx))
+            self.assertIsNotNone(await store.get("done-2", ctx))
+            self.assertIsNotNone(await store.get("done-3", ctx))
+            self.assertIsNotNone(await store.get("waiting", ctx))
+        asyncio.run(scenario())
+
+    def test_real_store_evicts_per_owner(self):
+        s = self.s
+        store = a2a_server.bounded_task_store(s, max_tasks=2)
+        alice, bob = self._ctx("alice"), self._ctx("bob")
+
+        async def scenario():
+            await store.save(self._task("shared", s.pb.TASK_STATE_COMPLETED), bob)
+            for i in range(3):
+                await store.save(self._task(f"a{i}", s.pb.TASK_STATE_COMPLETED), alice)
+            await store.save(self._task("shared", s.pb.TASK_STATE_COMPLETED), alice)
+            self.assertIsNone(await store.get("a1", alice))
+            self.assertIsNotNone(await store.get("shared", bob))
+            listed_bob = await store.list(s.pb.ListTasksRequest(), bob)
+            self.assertEqual([t.id for t in listed_bob.tasks], ["shared"])
+        asyncio.run(scenario())
+        self.assertEqual(len(store._finished["alice"]), 2)
+        self.assertEqual(len(store._finished["bob"]), 1)
+
+    def test_default_cap_is_bounded(self):
+        s = self.s
+        store = a2a_server.bounded_task_store(s)
+        cap = a2a_server.MAX_TERMINAL_TASKS
+        ctx = self._ctx()
+
+        async def scenario():
+            for i in range(cap + 25):
+                await store.save(self._task(f"t{i}", s.pb.TASK_STATE_COMPLETED), ctx)
+            self.assertEqual(len(store._finished[""]), cap)
+            self.assertIsNone(await store.get("t0", ctx))
+            self.assertIsNotNone(await store.get(f"t{cap + 24}", ctx))
+        asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     unittest.main()
