@@ -213,5 +213,64 @@ class AuditTailBoundTests(_StateMixin, unittest.TestCase):
         self.assertIn("review fixture 4", json.dumps(self._tail(1), ensure_ascii=False))
 
 
+# --------------------------------------------------------------- P1
+# _SECRET_KV 键名无界 → 平方级回溯：4.5 万字符 8 秒，32 万字符要数小时。
+
+class RedactPerformanceTests(unittest.TestCase):
+    LONG = "Zm9vYmFy-" * 5000          # 45000 字符 URL-safe base64
+
+    def test_long_token_free_input_is_redacted_quickly(self):
+        start = time.monotonic()
+        out = core.redact(self.LONG)
+        self.assertEqual(out, self.LONG)   # 不含凭据：原样保留
+        self.assertLess(time.monotonic() - start, 2.0)
+
+    def test_scaling_is_linear_not_quadratic(self):
+        dense = ("A" * 63 + "-" * 8 + "B" * 63 + "." * 8) * 300   # 连字符/点密集
+        samples = {}
+        for factor in (1, 2):
+            text = dense * factor
+            start = time.monotonic()
+            core.redact(text)
+            samples[factor] = time.monotonic() - start
+        # 平方级会给出 ~4×；给线性实现留 3× 的抖动余量
+        self.assertLess(samples[2], samples[1] * 3 + 0.05, samples)
+
+    def test_semantics_preserved_on_realistic_keys(self):
+        cases = {
+            "password=hunter2": "password=" + core.REDACTED,
+            "export DB_PASSWORD='p@ss w0rd'": "export DB_PASSWORD=" + core.REDACTED,
+            "api-key: abc123def456": "api-key: " + core.REDACTED,
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI": "AWS_SECRET_ACCESS_KEY=" + core.REDACTED,
+            "PRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----\"":
+                "PRIVATE_KEY=" + core.REDACTED,
+            "\"token\": \"eyJhbGciOiJIUzI1NiJ9.payload.sig\"":
+                "\"token\": " + core.REDACTED,
+            "x-auth-token=abc": "x-auth-token=" + core.REDACTED,
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(core.redact(text), want)
+        # Authorization 头两条规则都会命中（先 Bearer 值、再整段）：只要值不残留即可
+        out = core.redact("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9")
+        self.assertNotIn("eyJhbGciOiJIUzI1NiJ9", out)
+        self.assertIn(core.REDACTED, out)
+        self.assertEqual(core.redact(out), out, "脱敏须幂等")
+
+    def test_tokens_and_pem_blocks_are_still_redacted(self):
+        pem = ("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n"
+               "-----END PRIVATE KEY-----")
+        self.assertEqual(core.redact(pem), core.REDACTED + " 私钥")
+        sk = "sk-" + "A1b2C3d4E5f6G7h8" * 2
+        self.assertEqual(core.redact("key " + sk), "key " + core.REDACTED)
+        self.assertEqual(core.redact("token=abc"), "token=" + core.REDACTED)
+
+    def test_plain_text_is_untouched(self):
+        for text in ("", "reload nginx; status: 200", "token bucket filled, 5 tokens",
+                     "NODE_ENV=production", "stdout: something happened"):
+            with self.subTest(text=text):
+                self.assertEqual(core.redact(text), text)
+
+
 if __name__ == "__main__":
     unittest.main()

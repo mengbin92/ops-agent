@@ -53,9 +53,13 @@ _AUTH_HEADER = re.compile(r"(?i)\b(authorization\s*:\s*(?:bearer|basic|token)\s+
 _SECRET_NAME = re.compile(
     r"(?i)(?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key|"
     r"private[_-]?key|credential|auth)")
+# 键名两段刻意有界（{0,64}）：无界的 `[A-Za-z0-9_.-]*` 会在每个词边界把剩余整段
+# 扫到串尾再回溯，连字符/点密集的长串（minified JS、URL-safe base64、签名段）是
+# 平方级耗时——4.5 万字符 8 秒、32 万字符要数小时，脱敏本身就能把 agent 卡死。
+# 代价是键名前缀超过 64 字符的赋值不再被这条规则识别；现实里的配置键远短于此。
 _SECRET_KV = re.compile(
-    r"(?i)([\"']?)\b([A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|apikey|"
-    r"access[_-]?key|private[_-]?key|credential|auth)[A-Za-z0-9_.-]*)\1"
+    r"(?i)([\"']?)\b([A-Za-z0-9_.-]{0,64}(?:password|passwd|secret|token|api[_-]?key|apikey|"
+    r"access[_-]?key|private[_-]?key|credential|auth)[A-Za-z0-9_.-]{0,64})\1"
     r"(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)")
 _TOKEN = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
