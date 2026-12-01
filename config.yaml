@@ -23,6 +23,8 @@ readonly_patterns:
   # 远程环境变量更可能含生产密钥，不进模型上下文）；不允许 -o 选项
   # （ProxyCommand 等可执行本地命令），单引号也不放行——统一用双引号。
   # core._classify_ssh 校验整条 SSH 形状后复用本机分类，避免只匹配远程命令前缀。
+  # 经 bash 工具 target 参数 / ops_exec 下发的命令同样拒绝裸 `env`
+  # （core._remote_only_blocked：classify 带目标时该段按 R2 处理）。
   - ^git[ \t]+(status|log|diff|show|blame|rev-parse|ls-files|ls-remote|rev-list|cat-file|for-each-ref|shortlog|describe|grep|count-objects)(?=[ \t]|$)
   - ^git[ \t]+reflog(?:[ \t]+(?:show|list)(?=[ \t]|$)|[ \t]*$)
   - ^git[ \t]+branch[ \t]*$

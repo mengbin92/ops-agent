@@ -282,7 +282,7 @@ def _ops_approve(args: dict, ctx: ToolContext) -> str:
     try:
         if target:  # 只允许给注册过的目标建戳
             remote.get_target(target)
-        level, _ = core.classify(args["command"])
+        level, _ = core.classify(args["command"], target)
         # 审批绑定实际执行环境（主机/cwd/k8s context），批准后环境变化即失效。
         env = core.resolve_env(args["command"], target)
         impact = (args.get("impact") or "").strip()

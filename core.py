@@ -332,17 +332,22 @@ def _parse_config(path: Path, cfg: dict) -> None:
             raise OpsxError(f"配置语法非法 {path}:{lineno}: {s}")
 
 
-def classify(cmd: str) -> tuple[str, str | None]:
-    """复合命令分段取最高风险级。返回 (级别, 命中的最高风险分段)。"""
+def classify(cmd: str, target: str | None = None) -> tuple[str, str | None]:
+    """复合命令分段取最高风险级。返回 (级别, 命中的最高风险分段)。
+
+    target 非空表示命令将在注册的远程目标上执行：本机白名单里个别命令
+    （裸 `env`）对远端收紧为 R2，见 `_remote_only_blocked`。
+    """
     if not isinstance(cmd, str) or not cmd.strip(" \t\n"):
         raise OpsxError("命令须为非空字符串")
     config = load_config()
     ssh_level = _classify_ssh(cmd.strip(" \t\n"))
     if ssh_level is not None:
         return ssh_level, cmd if ssh_level != "R0" else None
+    remote = target is not None
     level, matched = "R0", None
     for seg in _segments(cmd):
-        seg_level = _classify_single(seg, config)
+        seg_level = _classify_single(seg, config, remote=remote)
         if _RANK[seg_level] > _RANK[level]:
             level, matched = seg_level, seg
     return level, matched
@@ -513,6 +518,22 @@ def _has_option_expansion(seg: str, words: list[str]) -> bool:
     return False
 
 
+def _remote_only_blocked(seg: str) -> bool:
+    """远程执行时按 R2 处理的本机只读命令：裸 `env`。
+
+    config.yaml 对裸 `ssh 主机 "env"` 的拒绝只覆盖 `_classify_ssh`；同一件事经
+    `bash` 工具的 target 参数（`_classify_single`）下发时曾按本机白名单放行 R0，
+    远程环境变量（更可能含生产密钥）就进了模型上下文。收紧点放在判定里而不是
+    靠调用方记得：check / approve / _stamp_valid / exec_change 都按目标分类。
+    `env` 带参数（`env FOO=1 cmd`）本来就不在只读白名单里。
+    """
+    try:
+        words = shlex.split(_strip_comment(seg))
+    except ValueError:
+        return False
+    return bool(words) and words[0] == "env"
+
+
 def _has_write_marker(seg: str) -> bool:
     """白名单形状但藏写行为时不按只读放行。
 
@@ -577,7 +598,7 @@ def _has_write_marker(seg: str) -> bool:
     return False
 
 
-def _classify_single(seg: str, config: dict) -> str:
+def _classify_single(seg: str, config: dict, remote: bool = False) -> str:
     ssh_level = _classify_ssh(seg)
     if ssh_level is not None:
         return ssh_level
@@ -585,6 +606,8 @@ def _classify_single(seg: str, config: dict) -> str:
     # 写标记仍看原始段：赋值里的 $(...) 不能在剥离后被忘掉。
     raw = seg
     seg = re.sub(r"^KUBECONFIG=[^\s]+[ \t]+", "", seg)
+    if remote and _remote_only_blocked(seg):
+        return "R2"
     for pat in config["readonly_patterns"]:
         if re.search(pat, seg):
             if _has_write_marker(raw):
@@ -1072,7 +1095,7 @@ def approve(cmd: str, ttl_seconds: int = 900, force: bool = False,
         raise OpsxError(f"审批可用次数须为 1-{MAX_APPROVAL_USES} 的整数（默认 1：一次一变）")
     impact, snapshot_files, snapshot_cmds = _validate_declarations(
         impact, snapshot_files, snapshot_cmds)
-    level, _ = classify(cmd)
+    level, _ = classify(cmd, target)
     if level == "R0":
         raise OpsxError("只读命令无需审批戳")
     if level == "R3" and not force:
@@ -1152,7 +1175,7 @@ def _stamp_valid(stamp, cmd: str, target: str | None, env: dict | None) -> bool:
             stamp.get("cmd_hash") == cmd_hash(cmd, target) and
             normalize(stamp.get("cmd") or "") == normalize(cmd) and
             stamp.get("target") == target and stamp.get("env") == env and
-            stamp.get("level") == classify(cmd)[0] and
+            stamp.get("level") == classify(cmd, target)[0] and
             (stamp.get("level") != "R3" or (stamp.get("force") is True and uses == 1)))
 
 
@@ -1371,7 +1394,7 @@ def stamp_env_mismatch(cmd: str, target: str | None = None,
 
 def check(cmd: str, target: str | None = None, env: dict | None = None, *,
           read_only: bool = False) -> tuple[int, str]:
-    level, matched = classify(cmd)
+    level, matched = classify(cmd, target)
     hit = sensitive_command(cmd, strict=bool(target))
     if hit:
         audit("check", cmd=cmd, level=level, result="deny-sensitive", target=target, path=hit)
@@ -2073,7 +2096,7 @@ def exec_change(
                     execution.finish(rec["id"], "aborted", error=output, phase="snapshot")
                     return 3, None, output
             execution.update(rec["id"], phase="authorize")
-            read_only = classify(cmd)[0] == "R0"
+            read_only = classify(cmd, target)[0] == "R0"
             if not read_only:
                 # 只有需要审批的变更才消耗次数：R0 只读命令没有戳，也不该被要求有。
                 # 剩余次数只对审批路径有意义，consume_stamp 的审计里已留痕。
