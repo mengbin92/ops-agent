@@ -100,7 +100,7 @@ class RemoteReadBannerTolerantTests(unittest.TestCase):
         return banner + marker + b"\n" + payload + b"\n" + marker + b"-END\n"
 
     def assert_read(self, payload, expected, banner=b""):
-        def fake_ssh(name, cmd, stdin=None, timeout=120):
+        def fake_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
             return subprocess.CompletedProcess([], 0, self.stdout_for(cmd, payload, banner), b"")
 
         with patch.object(remote, "_ssh", fake_ssh):
@@ -130,7 +130,7 @@ class RemoteReadBannerTolerantTests(unittest.TestCase):
         self.assert_read(payload, payload)
 
     def test_missing_with_banner(self):
-        def fake_ssh(name, cmd, stdin=None, timeout=120):
+        def fake_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
             return subprocess.CompletedProcess(
                 [], 0, self.stdout_for(cmd, b"", b"banner noise\n", missing=True), b"")
 

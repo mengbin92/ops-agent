@@ -35,7 +35,7 @@ class ChangeSafetyReviewTests(unittest.TestCase):
         return rec
 
     @staticmethod
-    def local_ssh(name, command, stdin=None, timeout=120):
+    def local_ssh(name, command, stdin=None, timeout=120, **kwargs):
         return subprocess.run(["/bin/sh", "-c", command], input=stdin,
                               capture_output=True, timeout=timeout)
 
@@ -78,7 +78,7 @@ class ChangeSafetyReviewTests(unittest.TestCase):
         with patch.object(remote, "_ssh", side_effect=self.local_ssh):
             sid = remote.snapshot_file("test", str(self.source))
         self.source.write_bytes(b"change before rollback")
-        def disconnected(name, command, stdin=None, timeout=120):
+        def disconnected(name, command, stdin=None, timeout=120, **kwargs):
             result = self.local_ssh(name, command, stdin, timeout)
             if ".opsx-restore." in command:
                 return subprocess.CompletedProcess([], 255, b"", b"connection reset")

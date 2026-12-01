@@ -25,8 +25,9 @@ R1（2026-10-28 16:57 – 11-04 17:37，56/56 成功、0 漏跑）已归档为�
 真实模型调用、实际通知渠道全链路已通过（[11-06 渠道验收](../validation/2026-11-06-w8-notify-channel.md)）；
 [11-09 隔离目录演练](../validation/2026-11-09-notify-drill.md)通过且收件端确认 5 封实收，
 但**不构成 R2 观察期内的送达证据**。S3 变更/恢复演练仍未授权，S4 发布门禁代码化未完成。
-测试基线（rc.4）：`./opsx selftest` 322/322、`python3 -m unittest discover -s tests` 364 项
-（350 通过、14 skipped）。逐日表 7 行仍全空，收口时按服务器原始记录统一回填。
+测试基线（rc.5）：`./opsx selftest` 322/322、`python3 -m unittest discover -s tests -p 'test_*.py'` 513 项
+（496 通过、17 skipped）；rc.4 时为 364 项。逐日表 R2 段 7 行已按服务器原始记录回填，见
+[R2 收口验收记录](../validation/2026-11-14-w8-r2-acceptance.md)。
 
 ## 1. 规划时判断与证据（2026-10-25）
 
@@ -38,7 +39,7 @@ W1–W8 的代码主闭环已经交付，不重复排期实现审批、通知、
 | ✅ 已交付 | 独立 Agent、CLI/MCP/RPC、确定性巡检、调度通知、受控变更、场景后验、离线状态恢复 | [候选版发布说明](../releases/release-v0.1.0-rc.1.md)；代码交付不代表实机验收通过 |
 | ✅ 历史验证 | 内置自检 309/309、独立回归 223/223、本地恢复演练 10/10 | [最近项目复审](../reviews/2026-10-24-project-review.md)；这是归档结果，本次没有重跑测试 |
 | ✅ 本次核对 | 归档本地演练的 24 项代码/策略摘要均与当前文件一致 | [本地证据](../validation/2026-10-24-w8-local-evidence.json)；仍为 `local_status=passed`、`overall_status=blocked` |
-| ✅ 当前基线（rc.4） | `./opsx selftest` 322/322、`python3 -m unittest discover -s tests` 364 项（350 通过、14 skipped） | [rc.4 发布说明](../releases/release-v0.1.0-rc.4.md)；此前 WorkBuddy 沙箱内 320/322 + 13 errors 为 shim 对临时目录 `mkdir(exist_ok=True)` 的误判，非代码回归 |
+| ✅ 当前基线（rc.5） | `./opsx selftest` 322/322、`python3 -m unittest discover -s tests -p 'test_*.py'` 513 项（496 通过、17 skipped） | [rc.5 发布说明](../releases/release-v0.1.0-rc.5.md)、[2026-11-30 审查](../reviews/2026-11-30-code-review.md)；此前 WorkBuddy 沙箱内 320/322 + 13 errors 为 shim 对临时目录 `mkdir(exist_ok=True)` 的误判，测试辅助函数已改用 `parents=True`，沙箱内可直接跑通 |
 | ⚠️ P1 / 高 | 真实 SSH 恢复、断线 unknown、服务后验仍缺通过证据；通知渠道已通过，7 天观察在修复版本上重计（R2 进行中） | R1 56/56 已归档为历史轮次；真实 LLM 与通知全链路证据见[11-06 渠道验收](../validation/2026-11-06-w8-notify-channel.md)；R2 起点 2026-11-07 09:38、预期 11-14 09:38，见[R2 重启记录](../validation/2026-11-07-w8-observation-restart.md)；[实机验收清单](../ops/w8-real-environment.md)第 4–8 步待执行 |
 | ⚠️ P1 / 高 | 正式版外部验收尚无发布流水线强制校验 | [发版规则](../ops/releasing.md)要求通过外部验收；[release.yml](../../.github/workflows/release.yml)仅按 tag 判断候选/正式，并复用只跑本地演练的 [selftest.yml](../../.github/workflows/selftest.yml) |
 

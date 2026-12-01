@@ -133,6 +133,11 @@ class Session:
             _prune_sessions()
 
 
+def _same(text: str) -> str:
+    """redact_obj 的原样叶子：只走结构遍历（探测过深嵌套），不脱敏。"""
+    return text
+
+
 def list_sessions() -> list[dict]:
     """按修改时间倒序列出会话：{id, mtime, turns, preview}。preview 取首条用户消息。
 
@@ -158,7 +163,7 @@ def list_sessions() -> list[dict]:
                         if i > 0 and not line.endswith("\n"):
                             torn_tail = True
                             continue
-                        raise ValueError("会话文件损坏")
+                        raise ValueError("会话文件损坏") from None
                     if i == 0:
                         if not isinstance(rec, dict) \
                                 or type(rec.get("format")) is not int \
@@ -170,14 +175,18 @@ def list_sessions() -> list[dict]:
                     if not isinstance(rec, dict):
                         raise ValueError("会话记录不是对象")
                     _validate_record(rec, i + 1)
-                    try:  # 与 _load 同关：过深嵌套的会话不能进恢复列表
-                        rec = core.redact_obj(rec)
+                    # 与 _load 同一道闸门（过深嵌套的会话不能进恢复列表），但不脱敏：
+                    # 列表只用到首条 user 消息的前 60 个字符，此前对每条记录整棵脱敏
+                    # 占本函数耗时 87%（300 会话 / 25 MB 约 1 秒）。
+                    try:
+                        core.redact_obj(rec, leaf=_same)
                     except RecursionError:
                         raise ValueError("会话消息嵌套过深") from None
                     if rec.get("role") == "user":
                         turns += 1
                         if not preview:
-                            preview = str(rec.get("content", ""))[:60]
+                            # 旧会话/手工导入的消息也会进模型上下文，预览同样脱敏后再截断。
+                            preview = core.redact(str(rec.get("content", "")))[:60]
                 if empty:
                     raise ValueError("会话文件为空")
             mtime = p.stat().st_mtime

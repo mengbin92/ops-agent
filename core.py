@@ -36,6 +36,13 @@ class OpsxError(Exception):
     pass
 
 
+class OutputLimitExceeded(OpsxError):
+    """命令输出超过采集上限，进程已被终止。
+
+    单独一类：远程命令因此中断时，远端可能仍在执行，调用方须按 unknown 处理
+    而不是 failed。本机进程组已被 killpg，与超时同样归为明确失败。"""
+
+
 class TargetBusy(OpsxError):
     """目标正被另一次变更占用。单独一类是为了让调用方区分"并发冲突"与其它错误：
     前者要用自己的退出码/提示（不是"你的命令有问题"）。"""
@@ -47,15 +54,31 @@ class TargetBusy(OpsxError):
 REDACTED = "[已脱敏]"
 SECRET_ENV_KEYS = ("OPSAGENT_API_KEY", "OPSAGENT_A2A_TOKEN", "OPSAGENT_SMTP_PASSWORD")
 READ_OUTPUT_LIMIT = 32 * 1024 * 1024
+# 变更命令的输出上限：比只读路径宽（完整输出是执行证据），但不再无界——
+# Popen.communicate 会把 stdout+stderr 全量缓冲进内存。
+CHANGE_OUTPUT_LIMIT = 128 * 1024 * 1024
+# 快照/回滚链路把文件整份读进内存（本机 read_bytes，远程经 SSH stdout），
+# 超过它的文件不支持自动快照与回滚：报错中止变更，而不是把 agent 内存打满。
+SNAPSHOT_FILE_LIMIT = 1024 * 1024 * 1024
 _PEM_KEY = re.compile(r"-----BEGIN[ A-Z0-9]*PRIVATE KEY-----.*?-----END[ A-Z0-9]*PRIVATE KEY-----",
                       re.S)
 _AUTH_HEADER = re.compile(r"(?i)\b(authorization\s*:\s*(?:bearer|basic|token)\s+)\S+")
 _SECRET_NAME = re.compile(
     r"(?i)(?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key|"
     r"private[_-]?key|credential|auth)")
+# 普通词恰好含凭据关键字（author / authority / secretary / tokenizer…）：不是键名。
+# 用显式白名单而不是收紧关键字——不在表里的词仍按凭据方向处理，宁可多脱不可漏脱。
+_BENIGN_NAME = re.compile(
+    r"(?i)^(?:[a-z0-9]+[_\-.])?"
+    r"(?:authors?|authored|authoring|authorit(?:y|ies)|secretar(?:y|ies)|tokeni[sz]\w*)"
+    r"(?:[_\-.](?:name|names|email|id|url|date|time|by|info|since|until))?$")
+# 键名两段刻意有界（{0,64}）：无界的 `[A-Za-z0-9_.-]*` 会在每个词边界把剩余整段
+# 扫到串尾再回溯，连字符/点密集的长串（minified JS、URL-safe base64、签名段）是
+# 平方级耗时——4.5 万字符 8 秒、32 万字符要数小时，脱敏本身就能把 agent 卡死。
+# 代价是键名前缀超过 64 字符的赋值不再被这条规则识别；现实里的配置键远短于此。
 _SECRET_KV = re.compile(
-    r"(?i)([\"']?)\b([A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|apikey|"
-    r"access[_-]?key|private[_-]?key|credential|auth)[A-Za-z0-9_.-]*)\1"
+    r"(?i)([\"']?)\b([A-Za-z0-9_.-]{0,64}(?:password|passwd|secret|token|api[_-]?key|apikey|"
+    r"access[_-]?key|private[_-]?key|credential|auth)[A-Za-z0-9_.-]{0,64})\1"
     r"(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)")
 _TOKEN = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
@@ -110,6 +133,18 @@ _CONTENT_READERS = frozenset({
 MAX_SENSITIVE_GLOB_MATCHES = 1024
 
 
+def _secret_name(name) -> bool:
+    """键名/词是否指向凭据。普通词（author 等）虽含关键字也不算。"""
+    key = str(name).strip()
+    return bool(_SECRET_NAME.search(key)) and not _BENIGN_NAME.match(key)
+
+
+def _redact_kv(match) -> str:
+    if not _secret_name(match.group(2)):
+        return match.group(0)
+    return match.group(1) + match.group(2) + match.group(1) + match.group(3) + REDACTED
+
+
 def redact(text: str) -> str:
     """把常见凭据/私钥换成占位符；幂等，可重复用于同一段文本。"""
     if not isinstance(text, str) or not text:
@@ -120,20 +155,26 @@ def redact(text: str) -> str:
             text = text.replace(secret, REDACTED)
     text = _PEM_KEY.sub(REDACTED + " 私钥", text)
     text = _AUTH_HEADER.sub(r"\1" + REDACTED, text)
-    text = _SECRET_KV.sub(
-        lambda m: m.group(1) + m.group(2) + m.group(1) + m.group(3) + REDACTED, text)
+    text = _SECRET_KV.sub(_redact_kv, text)
     return _TOKEN.sub(REDACTED, text)
 
 
-def redact_obj(value):
-    """会话记录脱敏：字符串脱敏，dict/list 递归复制（不改原对象）。"""
+def redact_obj(value, *, leaf=None):
+    """会话记录脱敏：字符串脱敏，dict/list 递归复制（不改原对象）。
+
+    leaf：替换叶子字符串的处理（接收并返回一个值），默认 redact。它同时是各持久化
+    通道（会话装载、执行记录、事件…）共用的"嵌套过深"闸门——递归形状只在这里定义
+    一次。只想借这道闸门探测结构、不需要真脱敏的调用方（会话列表）传一个原样返回的
+    leaf：遍历路径与栈消耗完全相同，但不跑正则。
+    """
+    leaf = leaf or redact
     if isinstance(value, str):
-        return redact(value)
+        return leaf(value)
     if isinstance(value, dict):
-        return {k: (REDACTED if isinstance(v, str) and v and _SECRET_NAME.search(str(k))
-                    else redact_obj(v)) for k, v in value.items()}
+        return {k: (REDACTED if isinstance(v, str) and v and _secret_name(k)
+                    else redact_obj(v, leaf=leaf)) for k, v in value.items()}
     if isinstance(value, list):
-        return [redact_obj(v) for v in value]
+        return [redact_obj(v, leaf=leaf) for v in value]
     return value
 
 
@@ -332,17 +373,22 @@ def _parse_config(path: Path, cfg: dict) -> None:
             raise OpsxError(f"配置语法非法 {path}:{lineno}: {s}")
 
 
-def classify(cmd: str) -> tuple[str, str | None]:
-    """复合命令分段取最高风险级。返回 (级别, 命中的最高风险分段)。"""
+def classify(cmd: str, target: str | None = None) -> tuple[str, str | None]:
+    """复合命令分段取最高风险级。返回 (级别, 命中的最高风险分段)。
+
+    target 非空表示命令将在注册的远程目标上执行：本机白名单里个别命令
+    （裸 `env`）对远端收紧为 R2，见 `_remote_only_blocked`。
+    """
     if not isinstance(cmd, str) or not cmd.strip(" \t\n"):
         raise OpsxError("命令须为非空字符串")
     config = load_config()
     ssh_level = _classify_ssh(cmd.strip(" \t\n"))
     if ssh_level is not None:
         return ssh_level, cmd if ssh_level != "R0" else None
+    remote = target is not None
     level, matched = "R0", None
     for seg in _segments(cmd):
-        seg_level = _classify_single(seg, config)
+        seg_level = _classify_single(seg, config, remote=remote)
         if _RANK[seg_level] > _RANK[level]:
             level, matched = seg_level, seg
     return level, matched
@@ -513,6 +559,22 @@ def _has_option_expansion(seg: str, words: list[str]) -> bool:
     return False
 
 
+def _remote_only_blocked(seg: str) -> bool:
+    """远程执行时按 R2 处理的本机只读命令：裸 `env`。
+
+    config.yaml 对裸 `ssh 主机 "env"` 的拒绝只覆盖 `_classify_ssh`；同一件事经
+    `bash` 工具的 target 参数（`_classify_single`）下发时曾按本机白名单放行 R0，
+    远程环境变量（更可能含生产密钥）就进了模型上下文。收紧点放在判定里而不是
+    靠调用方记得：check / approve / _stamp_valid / exec_change 都按目标分类。
+    `env` 带参数（`env FOO=1 cmd`）本来就不在只读白名单里。
+    """
+    try:
+        words = shlex.split(_strip_comment(seg))
+    except ValueError:
+        return False
+    return bool(words) and words[0] == "env"
+
+
 def _has_write_marker(seg: str) -> bool:
     """白名单形状但藏写行为时不按只读放行。
 
@@ -577,7 +639,7 @@ def _has_write_marker(seg: str) -> bool:
     return False
 
 
-def _classify_single(seg: str, config: dict) -> str:
+def _classify_single(seg: str, config: dict, remote: bool = False) -> str:
     ssh_level = _classify_ssh(seg)
     if ssh_level is not None:
         return ssh_level
@@ -585,6 +647,8 @@ def _classify_single(seg: str, config: dict) -> str:
     # 写标记仍看原始段：赋值里的 $(...) 不能在剥离后被忘掉。
     raw = seg
     seg = re.sub(r"^KUBECONFIG=[^\s]+[ \t]+", "", seg)
+    if remote and _remote_only_blocked(seg):
+        return "R2"
     for pat in config["readonly_patterns"]:
         if re.search(pat, seg):
             if _has_write_marker(raw):
@@ -1072,7 +1136,7 @@ def approve(cmd: str, ttl_seconds: int = 900, force: bool = False,
         raise OpsxError(f"审批可用次数须为 1-{MAX_APPROVAL_USES} 的整数（默认 1：一次一变）")
     impact, snapshot_files, snapshot_cmds = _validate_declarations(
         impact, snapshot_files, snapshot_cmds)
-    level, _ = classify(cmd)
+    level, _ = classify(cmd, target)
     if level == "R0":
         raise OpsxError("只读命令无需审批戳")
     if level == "R3" and not force:
@@ -1152,7 +1216,7 @@ def _stamp_valid(stamp, cmd: str, target: str | None, env: dict | None) -> bool:
             stamp.get("cmd_hash") == cmd_hash(cmd, target) and
             normalize(stamp.get("cmd") or "") == normalize(cmd) and
             stamp.get("target") == target and stamp.get("env") == env and
-            stamp.get("level") == classify(cmd)[0] and
+            stamp.get("level") == classify(cmd, target)[0] and
             (stamp.get("level") != "R3" or (stamp.get("force") is True and uses == 1)))
 
 
@@ -1371,7 +1435,7 @@ def stamp_env_mismatch(cmd: str, target: str | None = None,
 
 def check(cmd: str, target: str | None = None, env: dict | None = None, *,
           read_only: bool = False) -> tuple[int, str]:
-    level, matched = classify(cmd)
+    level, matched = classify(cmd, target)
     hit = sensitive_command(cmd, strict=bool(target))
     if hit:
         audit("check", cmd=cmd, level=level, result="deny-sensitive", target=target, path=hit)
@@ -1450,9 +1514,15 @@ def _snapshot_file_into(d: Path, path_str: str, items: list) -> None:
     src = Path(path_str)
     if not src.is_file():
         raise OpsxError(f"快照源不是文件: {path_str}")
+    if src.stat().st_size > SNAPSHOT_FILE_LIMIT:
+        raise OpsxError(f"快照源超过 {SNAPSHOT_FILE_LIMIT} 字节上限，拒绝复制: {path_str}。"
+                        "快照整份读入内存，过大的文件请人工备份后再走变更流程")
     dest = d / "files" / str(src.resolve()).lstrip("/")
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dest)
+    if dest.stat().st_size > SNAPSHOT_FILE_LIMIT:
+        # 复制期间文件增长：不留超限副本（调用方会清理整个快照目录）
+        raise OpsxError(f"快照源在复制期间超过 {SNAPSHOT_FILE_LIMIT} 字节上限: {path_str}")
     items.append({
         "type": "file",
         "src": str(src.resolve()),
@@ -1484,18 +1554,23 @@ def run_shell(cmd: str, timeout: float, env: dict | None = None, *,
               max_output_bytes: int | None = None) -> subprocess.CompletedProcess:
     """超时终止整个进程组，避免 shell 退出后子进程继续变更。
 
-    env 缺省继承当前进程环境。kubectl diff 只使用内置差异命令。"""
+    env 缺省继承当前进程环境。agent 自身的凭据（SECRET_ENV_KEYS）在任何路径都不
+    进子进程：只读路径靠 capture_read_output 剔除，但审批后的变更命令走的是另一条
+    分支，曾把 OPSAGENT_API_KEY / SMTP 密码原样交给被批准的脚本。剔除放在这里统一做。
+    kubectl diff 只使用内置差异命令。"""
+    child_env = dict(os.environ if env is None else env)
+    for key in SECRET_ENV_KEYS:
+        child_env.pop(key, None)
     if is_kubectl_diff(cmd):
-        env = dict(os.environ if env is None else env)
-        env.pop("KUBECTL_EXTERNAL_DIFF", None)
+        child_env.pop("KUBECTL_EXTERNAL_DIFF", None)
     if max_output_bytes is not None:
         result = capture_read_output(["/bin/sh", "-c", cmd], timeout, max_output_bytes,
-                                     env=env, merge_stderr=False)
+                                     env=child_env, merge_stderr=False)
         return subprocess.CompletedProcess(cmd, result.returncode,
                                            result.stdout.decode("utf-8", "replace"),
                                            result.stderr.decode("utf-8", "replace"))
     with subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, encoding="utf-8", errors="replace", env=env,
+                          text=True, encoding="utf-8", errors="replace", env=child_env,
                           start_new_session=True) as process:
         try:
             stdout, stderr = process.communicate(timeout=timeout)
@@ -1533,7 +1608,7 @@ def capture_read_output(argv: list[str], timeout: float, max_bytes: int, *,
                             continue
                         size += len(chunk)
                         if size > max_bytes:
-                            raise OpsxError(f"采集输出超过 {max_bytes} 字节上限；请缩小范围")
+                            raise OutputLimitExceeded(f"采集输出超过 {max_bytes} 字节上限；请缩小范围")
                         key.data.extend(chunk)
             code = process.wait(timeout=max(0, deadline - time.monotonic()))
         except BaseException:
@@ -1653,6 +1728,53 @@ def load_snapshot(snapshot_id: str) -> tuple[Path, dict]:
 
 
 DIFF_LIMIT = 4000  # 回滚预览里的差异展示上限（按字符）
+DIFF_MAX_LINES = 2000   # 参与比对与脱敏的行数上限：difflib 近似 O(n·m)，大文件先截行再比
+
+
+def _head_lines(data: bytes) -> tuple[list[str], bool]:
+    """前 DIFF_MAX_LINES 行与"是否被截断"。非 UTF-8 抛 UnicodeDecodeError 交给调用方。"""
+    text = data.decode("utf-8")
+    lines, start = [], 0
+    while len(lines) < DIFF_MAX_LINES:
+        end = text.find("\n", start)
+        if end < 0:
+            if start < len(text):
+                lines.append(text[start:])
+            return lines, False
+        lines.append(text[start:end])
+        start = end + 1
+    return lines, start < len(text)
+
+
+def _diff_text(current: bytes, archived: bytes, src: str, snapshot_id: str) -> str:
+    try:
+        cur, cur_clipped = _head_lines(current)
+        old, old_clipped = _head_lines(archived)
+    except UnicodeDecodeError:
+        return "（二进制文件，差异从略）"
+    # 整段脱敏后再切行：私钥块跨行，逐行脱敏会让 PEM 正文漏出来。
+    cur = redact("\n".join(cur)).splitlines()
+    old = redact("\n".join(old)).splitlines()
+    if "\x00" in "\n".join(cur) or "\x00" in "\n".join(old):
+        return "（二进制文件，差异从略）"
+    diff = "\n".join(difflib.unified_diff(
+        cur, old, fromfile=f"当前 {src}", tofile=f"快照 {snapshot_id}", lineterm="", n=2))
+    clipped = cur_clipped or old_clipped
+    same = current == archived
+    if diff:
+        pass
+    elif same:
+        diff = "（内容与快照一致）"
+    elif clipped:
+        diff = (f"（前 {DIFF_MAX_LINES} 行的脱敏文本预览无差异；"
+                "变化可能在被脱敏的内容或之后的行）")
+    else:
+        diff = "（内容有变化，脱敏后的文本预览无差异）"
+    # 截行提示放在最前面而不是末尾：末尾会被 DIFF_LIMIT 截断砍掉，而这条提示正是
+    # 解释"预览为什么只覆盖文件开头"的那一句。完全一致时不必提示。
+    if clipped and not same:
+        diff = f"...[文件超过前 {DIFF_MAX_LINES} 行，差异只比对前 {DIFF_MAX_LINES} 行]\n{diff}"
+    return diff if len(diff) <= DIFF_LIMIT else diff[:DIFF_LIMIT] + "\n...[差异已截断]"
 
 
 def _local_restore_path(src: str) -> Path:
@@ -1682,25 +1804,11 @@ def _local_read_state(src: str) -> tuple[bool, bytes]:
             return False, b""
         if not stat.S_ISREG(info.st_mode):
             raise OpsxError(f"本机回滚路径不是普通文件: {src}")
+        if info.st_size > SNAPSHOT_FILE_LIMIT:
+            raise OpsxError(f"本机文件超过 {SNAPSHOT_FILE_LIMIT} 字节上限，无法读取做回滚前副本: {src}")
         return True, p.read_bytes()
     except OSError as e:
         raise OpsxError(f"回滚前读取当前文件失败 {src}: {e}") from e
-
-
-def _diff_text(current: bytes, archived: bytes, src: str, snapshot_id: str) -> str:
-    try:
-        cur = redact(current.decode("utf-8"))
-        old = redact(archived.decode("utf-8"))
-    except UnicodeDecodeError:
-        return "（二进制文件，差异从略）"
-    if "\x00" in cur or "\x00" in old:
-        return "（二进制文件，差异从略）"
-    diff = "\n".join(difflib.unified_diff(
-        cur.splitlines(), old.splitlines(), fromfile=f"当前 {src}",
-        tofile=f"快照 {snapshot_id}", lineterm="", n=2))
-    if not diff:
-        return "（内容与快照一致）" if current == archived else "（内容有变化，脱敏后的文本预览无差异）"
-    return diff if len(diff) <= DIFF_LIMIT else diff[:DIFF_LIMIT] + "\n...[差异已截断]"
 
 
 def rollback_plan(snapshot_id: str, read_state=None) -> dict:
@@ -2073,7 +2181,7 @@ def exec_change(
                     execution.finish(rec["id"], "aborted", error=output, phase="snapshot")
                     return 3, None, output
             execution.update(rec["id"], phase="authorize")
-            read_only = classify(cmd)[0] == "R0"
+            read_only = classify(cmd, target)[0] == "R0"
             if not read_only:
                 # 只有需要审批的变更才消耗次数：R0 只读命令没有戳，也不该被要求有。
                 # 剩余次数只对审批路径有意义，consume_stamp 的审计里已留痕。
@@ -2088,7 +2196,7 @@ def exec_change(
                     return 2, sid, output
             execution.update(rec["id"], phase="exec")
             dispatched = True   # 从这一刻起命令可能已经生效
-            capture = {"max_output_bytes": READ_OUTPUT_LIMIT} if read_only else {}
+            capture = {"max_output_bytes": READ_OUTPUT_LIMIT if read_only else CHANGE_OUTPUT_LIMIT}
             exit_code, status, output, err = run_change(cmd, timeout, **capture)
             if sid is None and not read_only:
                 # 变更没带任何回滚材料：明说，别让人误以为 ops_rollback 能救
@@ -2139,5 +2247,10 @@ def _run_change(cmd: str, timeout: int, *,
         return (4, "failed",
                 f"[opsx] 超时：命令超过 {timeout}s 未结束，已终止进程组",
                 f"超时 {timeout}s，进程组已终止")
+    except OutputLimitExceeded as e:
+        # 与超时同类：进程组已被终止，是明确的失败；但已输出的那部分不返回
+        return (1, "failed",
+                redact(f"[opsx] {e}；进程组已终止，变更可能只完成了一部分，"
+                       "请按执行记录核实"), f"{e}，进程组已终止")
     except (OSError, OpsxError) as e:
         return 1, "failed", redact(f"[opsx] 执行失败: {e}"), f"{type(e).__name__}: {e}"

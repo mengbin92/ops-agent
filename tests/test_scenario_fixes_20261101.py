@@ -28,7 +28,8 @@ class AuditFixesTestBase(unittest.TestCase):
 
     def write_scenario(self, name, body):
         path = self.state / "scenarios" / (name + ".json")
-        path.parent.mkdir(exist_ok=True)
+        # 同 test_review_20261024_agent.write_session：带 parents 以兼容部分宿主沙箱。
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(body), encoding="utf-8")
 
     def execution_records(self):

@@ -15,6 +15,8 @@ import ipaddress
 import json
 import os
 import sys
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import SplitResult, urlsplit
 
@@ -28,6 +30,7 @@ HOST_DEFAULT = "127.0.0.1"
 PORT_DEFAULT = 8080
 CARD_PATH = "/.well-known/agent-card.json"
 SKILL_LIMIT = 20
+MAX_TERMINAL_TASKS = 200   # 任务存储里常驻的终态 task 上限（见 bounded_task_store）
 
 AGENT_NAME = "ops-agent"
 AGENT_DESC = ("只读优先的运维智能体：本机/SSH/K8s/Docker 排查、确定性巡检、"
@@ -173,11 +176,86 @@ class BearerAuthMiddleware:
         return await self.app(scope, receive, send)
 
 
+def bounded_task_store(s, max_tasks: int = MAX_TERMINAL_TASKS):
+    """给 SDK 的内存任务存储加 LRU 上限：只淘汰终态 task。
+
+    `InMemoryTaskStore` 只是一个字典（save / get / delete / list，没有任何淘汰），
+    而 a2a_executor 已给会话（MAX_SESSIONS）与待确认单（MAX_PENDING）设了上限并
+    注明"不设限就是内存泄漏"——SDK 这一侧同样只增不减：每个 task 的 history 与完整
+    artifact（未截断的回复正文）常驻内存，长期运行的服务会被它拖垮。
+
+    只淘汰终态（completed / failed / canceled / rejected）task：INPUT_REQUIRED 仍在
+    等人答复、WORKING 仍在执行的 task 永不淘汰。被淘汰的 task 再 GetTask 会得到
+    "不存在"；需要长期留存请换数据库后端的 TaskStore。
+
+    按 owner 分桶计数：SDK 1.x 的存储按 owner_resolver(context)（即
+    context.user.user_name）分区，delete(task_id, context) 只在当前 owner 的分区内
+    生效——全局计数会让"用 A 的上下文去删 B 的 task"静默失败，上限形同虚设。
+    """
+    terminal = frozenset((s.pb.TASK_STATE_COMPLETED, s.pb.TASK_STATE_FAILED,
+                           s.pb.TASK_STATE_CANCELED, s.pb.TASK_STATE_REJECTED))
+
+    class BoundedTaskStore(s.InMemoryTaskStore):
+        def __init__(self):
+            super().__init__()
+            self._finished: "dict[str, OrderedDict]" = {}   # owner → task_id 的 LRU
+            self._finished_lock = threading.Lock()
+            # owner 解析器没有公开入口，只能从 SDK 的内部对象取；取不到（SDK 结构
+            # 变了）时退回单桶 ""：宁可少删，也不误删。
+            self._owner_of = getattr(getattr(self, "_impl", None), "owner_resolver", None)
+
+        def _owner(self, context) -> str:
+            if self._owner_of is None:
+                return ""
+            try:
+                return str(self._owner_of(context))
+            except Exception:  # noqa: BLE001 —— 解析不出 owner 就归单桶
+                return ""
+
+        async def save(self, task, context) -> None:
+            await super().save(task, context)
+            state = getattr(getattr(task, "status", None), "state", None)
+            evict = []
+            with self._finished_lock:
+                bucket = self._finished.setdefault(self._owner(context), OrderedDict())
+                if state in terminal:
+                    bucket[task.id] = None
+                    bucket.move_to_end(task.id)
+                    while len(bucket) > max_tasks:
+                        victim, _ = bucket.popitem(last=False)
+                        evict.append(victim)
+                else:
+                    bucket.pop(task.id, None)
+            for victim in evict:
+                try:
+                    # victim 与 context 同一 owner 分区：delete 才真的删得掉
+                    await super().delete(victim, context)
+                except Exception:  # noqa: BLE001 —— 淘汰失败不影响本次保存
+                    pass
+
+        async def get(self, task_id, context):
+            task = await super().get(task_id, context)
+            with self._finished_lock:
+                bucket = self._finished.get(self._owner(context))
+                if bucket is not None and task_id in bucket:
+                    bucket.move_to_end(task_id)
+            return task
+
+        async def delete(self, task_id, context) -> None:
+            await super().delete(task_id, context)
+            with self._finished_lock:
+                bucket = self._finished.get(self._owner(context))
+                if bucket is not None:
+                    bucket.pop(task_id, None)
+
+    return BoundedTaskStore()
+
+
 def create_app(executor, card, token: str = ""):
     """组装 ASGI app。token 非空时启用 Bearer 校验。"""
     s = sdk()
     handler = s.DefaultRequestHandler(
-        agent_executor=executor, task_store=s.InMemoryTaskStore(), agent_card=card)
+        agent_executor=executor, task_store=bounded_task_store(s), agent_card=card)
     routes = (s.create_agent_card_routes(card)
               + s.create_jsonrpc_routes(handler, rpc_url="/"))
     app = s.Starlette(routes=routes)

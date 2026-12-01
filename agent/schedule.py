@@ -339,8 +339,9 @@ def _describe_checks(entry: dict) -> str:
     return f"{spec.get('targets') or 'all'}（{groups}）"
 
 
-def add(prompt: str, every_seconds=None, daily=None, timeout_seconds=None,
-        checks_target=None, checks_groups=None) -> dict:
+def validate_add(prompt, every_seconds=None, daily=None, timeout_seconds=None) -> str:
+    """add 的入参校验，返回脱敏后的 prompt。单独成函数：agent 工具要先校验、再请人
+    确认——否则人批准之后才看到"二选一"这类参数错误。"""
     prompt = core.redact((prompt or "").strip())
     if not prompt:
         raise ScheduleError("prompt 不能为空")
@@ -350,6 +351,16 @@ def add(prompt: str, every_seconds=None, daily=None, timeout_seconds=None,
                                         or not MIN_TASK_TIMEOUT <= timeout_seconds <= MAX_TASK_TIMEOUT):
         raise ScheduleError(
             f"timeout_seconds 须为 {MIN_TASK_TIMEOUT}-{MAX_TASK_TIMEOUT} 的整数秒")
+    if every_seconds is not None:
+        _interval(every_seconds)
+    elif not isinstance(daily, str) or not DAILY_RE.fullmatch(daily):
+        raise ScheduleError("daily 格式应为 HH:MM（24 小时制）")
+    return prompt
+
+
+def add(prompt: str, every_seconds=None, daily=None, timeout_seconds=None,
+        checks_target=None, checks_groups=None) -> dict:
+    prompt = validate_add(prompt, every_seconds, daily, timeout_seconds)
     now = time.time()
     entry = {"id": "sch-" + uuid.uuid4().hex[:6], "prompt": prompt, "enabled": True,
              "every_seconds": None, "daily": None, "created": now, "last_run": None}

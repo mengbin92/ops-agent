@@ -1237,7 +1237,7 @@ def test_remote_exec_snapshot_and_rollback():
     _write_targets()
     calls = []
 
-    def fake_ssh(name, cmd, stdin=None, timeout=120):
+    def fake_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         resolved = _fake_resolved_response(cmd)
         if resolved is not None:
             return resolved
@@ -1311,7 +1311,7 @@ def test_remote_snapshot_failure_aborts():
     sdir = Path(core.STATE_DIR, "snapshots")
     before = len(list(sdir.iterdir())) if sdir.exists() else 0
 
-    def fake_ssh(name, cmd, stdin=None, timeout=120):
+    def fake_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         return subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"cat: no such file")
 
     orig = remote._ssh
@@ -1499,7 +1499,7 @@ def test_remote_rollback_failure_reported():
     _write_targets()
     core.approve("systemctl restart nginx", ttl_seconds=60, target="web1")
 
-    def fake_ssh(name, cmd, stdin=None, timeout=120):
+    def fake_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         resolved = _fake_resolved_response(cmd)
         if resolved is not None:
             return resolved
@@ -2010,8 +2010,12 @@ def test_schedule_store_and_due():
     events = [json.loads(l)["event"] for l in
               (core.STATE_DIR / "audit.jsonl").read_text().strip().splitlines()[-4:]]
     assert events.count("schedule-run") == 2
-    # remove 支持唯一前缀
-    assert schedule.remove(entry["id"][:7])["id"] == entry["id"]
+    # remove 支持唯一前缀。前缀长度取到与另一条 id 区分开为止：固定取 7 位时，
+    # 两条随机 id 的前 3 位十六进制约有 1/4096 概率相同，_find 会报"前缀不唯一"。
+    prefix = entry["id"][:7]
+    while daily["id"].startswith(prefix) and len(prefix) < len(entry["id"]):
+        prefix += entry["id"][len(prefix)]
+    assert schedule.remove(prefix)["id"] == entry["id"]
     assert schedule.remove(daily["id"])["id"] == daily["id"]
     assert schedule.list_entries() == []
     (core.STATE_DIR / "schedules.json").unlink(missing_ok=True)
@@ -2162,15 +2166,29 @@ def test_schedule_memory_and_readonly_context():
 def test_schedule_tool_and_lock():
     from agent import schedule, tools as agent_tools
     (core.STATE_DIR / "schedules.json").unlink(missing_ok=True)
-    ctx = agent_tools.ToolContext()
+    # add/remove/pause/resume 需要人工确认：这里给出一个总是批准的通道
+    questions = []
+    ctx = agent_tools.ToolContext(ask_user=lambda q: questions.append(q) or "yes")
+    # 没有确认通道 / 用户拒绝：不写入
+    assert "拒绝" in agent_tools.dispatch("schedule", {"action": "add", "prompt": "x",
+                                                       "every_seconds": 3600},
+                                          agent_tools.ToolContext())
+    assert "拒绝" in agent_tools.dispatch("schedule", {"action": "add", "prompt": "x",
+                                                       "every_seconds": 3600},
+                                          agent_tools.ToolContext(ask_user=lambda q: "no"))
+    assert schedule.list_entries() == []
     out = agent_tools.dispatch("schedule", {"action": "add", "prompt": "每日磁盘巡检",
                                             "every_seconds": 3600}, ctx)
     assert "已添加" in out and "sch-" in out
+    assert "每日磁盘巡检" in questions[-1] and "3600" in questions[-1], '确认框须展示完整任务'
     assert "每日磁盘巡检" in agent_tools.dispatch("schedule", {"action": "list"}, ctx)
     entry = schedule.list_entries()[0]
     assert "已删除" in agent_tools.dispatch("schedule", {"action": "remove", "id": entry["id"]}, ctx)
+    assert entry["id"] in questions[-1] and "每日磁盘巡检" in questions[-1]
     assert agent_tools.dispatch("schedule", {"action": "list"}, ctx).startswith("(无定时任务")
+    # 参数错误先于确认报出（不必等用户批准后才发现）
     assert "二选一" in agent_tools.dispatch("schedule", {"action": "add", "prompt": "x"}, ctx)
+    assert len(questions) == 2
     if schedule.fcntl is not None:  # 同一文件第二个锁拿不到（双守护/双 cron 不会并发）
         with schedule._locked("schedules.lock", block=False) as first:
             assert first is True
@@ -2752,8 +2770,15 @@ def test_memory_tool_and_system_injection():
     # 无记忆时 system prompt 原样
     assert loop._default_system() == loop.SYSTEM_PROMPT
     ctx = agent_tools.ToolContext()
+    # 记入长期记忆需要人工确认：没有通道 / 用户拒绝都不写
+    assert "拒绝" in agent_tools.dispatch("remember", {"text": "x"}, ctx)
+    assert "拒绝" in agent_tools.dispatch("remember", {"text": "x"},
+                                          agent_tools.ToolContext(ask_user=lambda q: "no"))
+    assert not p.exists()
+    questions = []
+    ctx = agent_tools.ToolContext(ask_user=lambda q: questions.append(q) or "yes")
     out = agent_tools.dispatch("remember", {"text": "db-01 的 5432 是只读备库"}, ctx)
-    assert "已记录" in out
+    assert "已记录" in out and "db-01 的 5432 是只读备库" in questions[-1]
     system = loop._default_system()
     assert "db-01" in system and "长期记忆" in system
     # 只读上下文（子代理/定时任务）不可用 remember
@@ -3313,7 +3338,7 @@ def test_remote_rollback_target_check_and_backup():
     core.approve("systemctl restart nginx", ttl_seconds=60, target="web1")
     pushed = []
 
-    def fake(name, cmd, stdin=None, timeout=120):
+    def fake(name, cmd, stdin=None, timeout=120, **kwargs):
         resolved = _fake_resolved_response(cmd)
         if resolved is not None:
             return resolved
@@ -4098,7 +4123,10 @@ def test_schedule_pause_resume():
     from agent import schedule, tools as agent_tools
     _clean_schedules()
     entry = schedule.add("巡检", every_seconds=3600)
-    ctx = agent_tools.ToolContext()
+    ctx = agent_tools.ToolContext(ask_user=lambda q: "yes")   # pause/resume 需要确认
+    assert "拒绝" in agent_tools.dispatch("schedule", {"action": "pause", "id": entry["id"]},
+                                          agent_tools.ToolContext())
+    assert schedule.list_entries()[0]["enabled"] is True, '未确认不得暂停'
     out = agent_tools.dispatch("schedule", {"action": "pause", "id": entry["id"]}, ctx)
     assert "已暂停" in out
     items = schedule.list_entries()
@@ -6821,7 +6849,7 @@ def test_remote_timeout_and_ssh255_become_unknown():
     core.approve(cmd, ttl_seconds=60, target="web1")
     orig = remote._ssh
 
-    def timeout_ssh(name, c, stdin=None, timeout=120):
+    def timeout_ssh(name, c, stdin=None, timeout=120, **kwargs):
         raise subprocess.TimeoutExpired(c, timeout)
 
     remote._ssh = timeout_ssh
@@ -6837,7 +6865,7 @@ def test_remote_timeout_and_ssh255_become_unknown():
     # 不自动重放：再执行被拦，且一次 ssh 都没发
     sent = []
 
-    def record_ssh(name, c, stdin=None, timeout=120):
+    def record_ssh(name, c, stdin=None, timeout=120, **kwargs):
         sent.append(c)
         return subprocess.CompletedProcess([], 0, b"", b"")
 
@@ -7192,7 +7220,7 @@ def test_rollback_script_fully_rendered_and_verified():
     _write_targets()
     real_run = subprocess.run
 
-    def fake_ssh(name, cmd, stdin=None, timeout=120):
+    def fake_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         if cmd.startswith("systemctl restart"):
             return subprocess.CompletedProcess([], 0, b"restarted\n", b"")
         # 其余（快照拉取/stat/恢复脚本）真正执行：残留的 @@ 占位符会在这里炸出来
@@ -7229,7 +7257,7 @@ def test_rollback_without_backcast_is_uncertain():
     _write_targets()
     core.approve("systemctl restart no-backcast", ttl_seconds=60, target="web1")
 
-    def fake_ssh(name, cmd, stdin=None, timeout=120):
+    def fake_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         resolved = _fake_resolved_response(cmd)
         if resolved is not None:
             return resolved
@@ -7810,7 +7838,7 @@ def test_w5_review_remote_symlink_snapshots_keep_real_file_mode():
     from unittest.mock import patch
     import remote
     _write_targets()
-    def local_ssh(name, cmd, stdin=None, timeout=120):
+    def local_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         return subprocess.run(['/bin/sh', '-c', cmd], input=stdin or b'', capture_output=True)
     with tempfile.TemporaryDirectory() as td, patch.object(remote, '_ssh', side_effect=local_ssh):
         real = Path(td, 'secret.conf')
@@ -7839,7 +7867,7 @@ def test_w5_review_remote_transport_stays_on_approved_target():
     for change in (False, True):
         registry = _write_targets()
         hosts = []
-        def ssh(name, cmd, stdin=None, timeout=120):
+        def ssh(name, cmd, stdin=None, timeout=120, **kwargs):
             host = remote.ssh_argv(name, cmd)[-2]
             hosts.append(host)
             if 'OPSX-RESOLVED' in cmd:
@@ -7951,14 +7979,14 @@ def test_w5_review_remote_rollback_disconnection_is_unknown():
     import execution
     import remote
     _write_targets()
-    def local_ssh(name, cmd, stdin=None, timeout=120):
+    def local_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         return subprocess.run(['/bin/sh', '-c', cmd], input=stdin or b'', capture_output=True)
     with tempfile.TemporaryDirectory() as td:
         source = Path(td, 'app.conf')
         source.write_bytes(b'archived')
         with patch.object(remote, '_ssh', side_effect=local_ssh):
             sid = remote.snapshot_file('web1', str(source))
-        def disconnect(name, cmd, stdin=None, timeout=120):
+        def disconnect(name, cmd, stdin=None, timeout=120, **kwargs):
             if '.opsx-restore.' in cmd:
                 return subprocess.CompletedProcess([], 255, b'', b'connection reset')
             return local_ssh(name, cmd, stdin, timeout)
@@ -7982,7 +8010,7 @@ def test_w5_review_remote_restore_checks_permission_postconditions():
     import execution
     import remote
     _write_targets()
-    def local_ssh(name, cmd, stdin=None, timeout=120):
+    def local_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         return subprocess.run(['/bin/sh', '-c', cmd], input=stdin or b'', capture_output=True)
     with tempfile.TemporaryDirectory() as td:
         source = Path(td, 'app.conf')
@@ -7992,7 +8020,7 @@ def test_w5_review_remote_restore_checks_permission_postconditions():
             sid = remote.snapshot_file('web1', str(source))
         for suffix in ('had=1 size=8', 'had=1 size=8 mode=644', 'size=8 mode=600',
                        'had=1 size=7 mode=600'):
-            def invalid_postcondition(name, cmd, stdin=None, timeout=120):
+            def invalid_postcondition(name, cmd, stdin=None, timeout=120, **kwargs):
                 if '.opsx-restore.' in cmd:
                     return subprocess.CompletedProcess([], 0, ('opsx-restored ' + suffix).encode(), b'')
                 return local_ssh(name, cmd, stdin, timeout)
@@ -8016,7 +8044,7 @@ def test_w5_review_remote_backup_interruption_is_aborted():
     import execution
     import remote
     _write_targets()
-    def local_ssh(name, cmd, stdin=None, timeout=120):
+    def local_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         return subprocess.run(['/bin/sh', '-c', cmd], input=stdin or b'', capture_output=True)
     with tempfile.TemporaryDirectory() as td, patch.object(remote, '_ssh', side_effect=local_ssh):
         source = Path(td, 'app.conf')
@@ -8048,7 +8076,7 @@ def test_w5_review_failed_terminal_write_blocks_live_process_replay():
             if record['status'] != 'running':
                 raise OSError('disk full')
             return write(record)
-        def fake_backend(command, timeout):
+        def fake_backend(command, timeout, **capture):
             sent.append(command)
             current = execution.find_latest(command)
             assert current['status'] == 'running', '正常持锁的执行不能误报unknown'
@@ -8121,7 +8149,7 @@ def test_w5_review_remote_rollback_rejects_retargeted_file_and_parent_links():
             def retarget():
                 link.unlink()
                 link.symlink_to(directory_b if kind == 'directory' else file_b)
-            def local_ssh(name, cmd, stdin=None, timeout=120):
+            def local_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
                 if kind == 'late' and '.opsx-restore.' in cmd:
                     retarget()
                 return subprocess.run(['/bin/sh', '-c', cmd], input=stdin or b'', capture_output=True)
