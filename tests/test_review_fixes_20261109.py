@@ -265,7 +265,7 @@ class ResolvedSensitiveSnapshotTests(_StateMixin, unittest.TestCase):
     def test_resolved_credential_path_is_rejected_before_read(self):
         commands = []
 
-        def fake_ssh(name, cmd, stdin=None, timeout=120):
+        def fake_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
             commands.append(cmd)
             if "OPSX-RESOLVED" in cmd:
                 return subprocess.CompletedProcess(
@@ -297,7 +297,7 @@ class RemoteByteTransportTests(_StateMixin, unittest.TestCase):
     """远程读取：失败必须中止；传输必须逐字节保真（真实 /bin/sh 执行生成脚本）。"""
 
     def _local_ssh(self, banner=b"", path_prefix=None):
-        def fake(name, cmd, stdin=None, timeout=120):
+        def fake(name, cmd, stdin=None, timeout=120, **kwargs):
             env = None
             if path_prefix is not None:
                 env = dict(os.environ, PATH=f"{path_prefix}:/usr/bin:/bin")
@@ -365,7 +365,7 @@ class RemoteByteTransportTests(_StateMixin, unittest.TestCase):
         core.approve(cmd, ttl_seconds=60, target="web1")
         state = {"read_fails": False, "restore": []}
 
-        def fake(name, command, stdin=None, timeout=120):
+        def fake(name, command, stdin=None, timeout=120, **kwargs):
             if "OPSX-RESOLVED" in command:
                 return subprocess.CompletedProcess(
                     [], 0, b"OPSX-RESOLVED\x00/etc/app.conf\x00", b"")
@@ -686,7 +686,7 @@ class RollbackPreviewGuardTests(_StateMixin, unittest.TestCase):
     """回滚预览发生在确认之前：改向/敏感必须在读取内容之前拒绝。"""
 
     def _patches(self, commands):
-        def local_ssh(name, cmd, stdin=None, timeout=120):
+        def local_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
             commands.append(cmd)
             return subprocess.run(["/bin/sh", "-c", cmd], input=stdin,
                                   capture_output=True, timeout=timeout)

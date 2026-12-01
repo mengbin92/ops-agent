@@ -1237,7 +1237,7 @@ def test_remote_exec_snapshot_and_rollback():
     _write_targets()
     calls = []
 
-    def fake_ssh(name, cmd, stdin=None, timeout=120):
+    def fake_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         resolved = _fake_resolved_response(cmd)
         if resolved is not None:
             return resolved
@@ -1311,7 +1311,7 @@ def test_remote_snapshot_failure_aborts():
     sdir = Path(core.STATE_DIR, "snapshots")
     before = len(list(sdir.iterdir())) if sdir.exists() else 0
 
-    def fake_ssh(name, cmd, stdin=None, timeout=120):
+    def fake_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         return subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"cat: no such file")
 
     orig = remote._ssh
@@ -1499,7 +1499,7 @@ def test_remote_rollback_failure_reported():
     _write_targets()
     core.approve("systemctl restart nginx", ttl_seconds=60, target="web1")
 
-    def fake_ssh(name, cmd, stdin=None, timeout=120):
+    def fake_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         resolved = _fake_resolved_response(cmd)
         if resolved is not None:
             return resolved
@@ -3313,7 +3313,7 @@ def test_remote_rollback_target_check_and_backup():
     core.approve("systemctl restart nginx", ttl_seconds=60, target="web1")
     pushed = []
 
-    def fake(name, cmd, stdin=None, timeout=120):
+    def fake(name, cmd, stdin=None, timeout=120, **kwargs):
         resolved = _fake_resolved_response(cmd)
         if resolved is not None:
             return resolved
@@ -6821,7 +6821,7 @@ def test_remote_timeout_and_ssh255_become_unknown():
     core.approve(cmd, ttl_seconds=60, target="web1")
     orig = remote._ssh
 
-    def timeout_ssh(name, c, stdin=None, timeout=120):
+    def timeout_ssh(name, c, stdin=None, timeout=120, **kwargs):
         raise subprocess.TimeoutExpired(c, timeout)
 
     remote._ssh = timeout_ssh
@@ -6837,7 +6837,7 @@ def test_remote_timeout_and_ssh255_become_unknown():
     # 不自动重放：再执行被拦，且一次 ssh 都没发
     sent = []
 
-    def record_ssh(name, c, stdin=None, timeout=120):
+    def record_ssh(name, c, stdin=None, timeout=120, **kwargs):
         sent.append(c)
         return subprocess.CompletedProcess([], 0, b"", b"")
 
@@ -7192,7 +7192,7 @@ def test_rollback_script_fully_rendered_and_verified():
     _write_targets()
     real_run = subprocess.run
 
-    def fake_ssh(name, cmd, stdin=None, timeout=120):
+    def fake_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         if cmd.startswith("systemctl restart"):
             return subprocess.CompletedProcess([], 0, b"restarted\n", b"")
         # 其余（快照拉取/stat/恢复脚本）真正执行：残留的 @@ 占位符会在这里炸出来
@@ -7229,7 +7229,7 @@ def test_rollback_without_backcast_is_uncertain():
     _write_targets()
     core.approve("systemctl restart no-backcast", ttl_seconds=60, target="web1")
 
-    def fake_ssh(name, cmd, stdin=None, timeout=120):
+    def fake_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         resolved = _fake_resolved_response(cmd)
         if resolved is not None:
             return resolved
@@ -7810,7 +7810,7 @@ def test_w5_review_remote_symlink_snapshots_keep_real_file_mode():
     from unittest.mock import patch
     import remote
     _write_targets()
-    def local_ssh(name, cmd, stdin=None, timeout=120):
+    def local_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         return subprocess.run(['/bin/sh', '-c', cmd], input=stdin or b'', capture_output=True)
     with tempfile.TemporaryDirectory() as td, patch.object(remote, '_ssh', side_effect=local_ssh):
         real = Path(td, 'secret.conf')
@@ -7839,7 +7839,7 @@ def test_w5_review_remote_transport_stays_on_approved_target():
     for change in (False, True):
         registry = _write_targets()
         hosts = []
-        def ssh(name, cmd, stdin=None, timeout=120):
+        def ssh(name, cmd, stdin=None, timeout=120, **kwargs):
             host = remote.ssh_argv(name, cmd)[-2]
             hosts.append(host)
             if 'OPSX-RESOLVED' in cmd:
@@ -7951,14 +7951,14 @@ def test_w5_review_remote_rollback_disconnection_is_unknown():
     import execution
     import remote
     _write_targets()
-    def local_ssh(name, cmd, stdin=None, timeout=120):
+    def local_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         return subprocess.run(['/bin/sh', '-c', cmd], input=stdin or b'', capture_output=True)
     with tempfile.TemporaryDirectory() as td:
         source = Path(td, 'app.conf')
         source.write_bytes(b'archived')
         with patch.object(remote, '_ssh', side_effect=local_ssh):
             sid = remote.snapshot_file('web1', str(source))
-        def disconnect(name, cmd, stdin=None, timeout=120):
+        def disconnect(name, cmd, stdin=None, timeout=120, **kwargs):
             if '.opsx-restore.' in cmd:
                 return subprocess.CompletedProcess([], 255, b'', b'connection reset')
             return local_ssh(name, cmd, stdin, timeout)
@@ -7982,7 +7982,7 @@ def test_w5_review_remote_restore_checks_permission_postconditions():
     import execution
     import remote
     _write_targets()
-    def local_ssh(name, cmd, stdin=None, timeout=120):
+    def local_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         return subprocess.run(['/bin/sh', '-c', cmd], input=stdin or b'', capture_output=True)
     with tempfile.TemporaryDirectory() as td:
         source = Path(td, 'app.conf')
@@ -7992,7 +7992,7 @@ def test_w5_review_remote_restore_checks_permission_postconditions():
             sid = remote.snapshot_file('web1', str(source))
         for suffix in ('had=1 size=8', 'had=1 size=8 mode=644', 'size=8 mode=600',
                        'had=1 size=7 mode=600'):
-            def invalid_postcondition(name, cmd, stdin=None, timeout=120):
+            def invalid_postcondition(name, cmd, stdin=None, timeout=120, **kwargs):
                 if '.opsx-restore.' in cmd:
                     return subprocess.CompletedProcess([], 0, ('opsx-restored ' + suffix).encode(), b'')
                 return local_ssh(name, cmd, stdin, timeout)
@@ -8016,7 +8016,7 @@ def test_w5_review_remote_backup_interruption_is_aborted():
     import execution
     import remote
     _write_targets()
-    def local_ssh(name, cmd, stdin=None, timeout=120):
+    def local_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
         return subprocess.run(['/bin/sh', '-c', cmd], input=stdin or b'', capture_output=True)
     with tempfile.TemporaryDirectory() as td, patch.object(remote, '_ssh', side_effect=local_ssh):
         source = Path(td, 'app.conf')
@@ -8048,7 +8048,7 @@ def test_w5_review_failed_terminal_write_blocks_live_process_replay():
             if record['status'] != 'running':
                 raise OSError('disk full')
             return write(record)
-        def fake_backend(command, timeout):
+        def fake_backend(command, timeout, **capture):
             sent.append(command)
             current = execution.find_latest(command)
             assert current['status'] == 'running', '正常持锁的执行不能误报unknown'
@@ -8121,7 +8121,7 @@ def test_w5_review_remote_rollback_rejects_retargeted_file_and_parent_links():
             def retarget():
                 link.unlink()
                 link.symlink_to(directory_b if kind == 'directory' else file_b)
-            def local_ssh(name, cmd, stdin=None, timeout=120):
+            def local_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
                 if kind == 'late' and '.opsx-restore.' in cmd:
                     retarget()
                 return subprocess.run(['/bin/sh', '-c', cmd], input=stdin or b'', capture_output=True)

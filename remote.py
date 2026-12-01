@@ -464,8 +464,21 @@ def _run_remote_change(name: str, cmd: str, timeout: int, **capture: int) -> tup
         return (4, "unknown",
                 f"[opsx] 超时：远程命令超过 {timeout}s 未结束，SSH 已终止，远端状态需确认",
                 f"远程执行超时 {timeout}s，远端可能仍在执行")
+    except core.OutputLimitExceeded as e:
+        # 输出超限会把 SSH 会话掐断。变更命令在远端未必随之停止：与超时同样记
+        # unknown，标 failed 会让人以为"没生效"而重跑一条可能已生效的命令。
+        # 只读命令没有副作用，仍按 failed（与 core.exec_change 的 read_only 同一判定）。
+        try:
+            read_only = core.classify(cmd, name)[0] == "R0"
+        except core.OpsxError:
+            read_only = False
+        if read_only:
+            return 1, "failed", core.redact(f"[opsx] 远程执行失败: {e}"), str(e)
+        return (1, "unknown",
+                core.redact(f"[opsx] {e}；SSH 会话已终止，远端命令可能仍在执行，状态需确认"),
+                f"{e}，远端执行状态未知")
     except (RemoteError, core.OpsxError) as e:
-        # SSH 启动失败，或只读命令超出采集上限。
+        # SSH 启动失败。
         return 1, "failed", core.redact(f"[opsx] 远程执行失败: {e}"), str(e)
     output = core.redact(_text(r))
     if r.returncode == 255 or r.returncode < 0:
@@ -477,8 +490,12 @@ def _run_remote_change(name: str, cmd: str, timeout: int, **capture: int) -> tup
             None if r.returncode == 0 else f"命令退出码 {r.returncode}")
 
 
-def _remote_read(name: str, path_str: str, timeout: int = IO_TIMEOUT) -> tuple[bool, bytes]:
+def _remote_read(name: str, path_str: str, timeout: int = IO_TIMEOUT,
+                 max_bytes: int = core.SNAPSHOT_FILE_LIMIT) -> tuple[bool, bytes]:
     """读取目标机当前文件内容（回滚预览/回滚前副本/快照源）。返回 (是否存在, 内容)。
+
+    内容整份读入内存，所以与快照源同一上限：超限按 RemoteError 中止，而不是把
+    本机内存打满。上限落在 SSH stdout 的总字节数上（含协议标记的少量余量）。
 
     协议：每次调用生成一个随机标记，begin/end/missing 都由本次标记导出。
     - 登录脚本（rc/MOTD）往 stdout 打印的噪声出现在开头，不影响解析；
@@ -494,9 +511,11 @@ def _remote_read(name: str, path_str: str, timeout: int = IO_TIMEOUT) -> tuple[b
                   f"printf '\\n{marker}-END\\n'; "
                   f"else printf '{marker}-MISSING\\n'; fi")
     try:
-        r = _ssh(name, remote_cmd, timeout=timeout)
+        r = _ssh(name, remote_cmd, timeout=timeout, max_output_bytes=max_bytes + 4096)
     except subprocess.TimeoutExpired as e:
         raise RemoteError(f"读取远程文件超时: {path_str}") from e
+    except core.OutputLimitExceeded as e:
+        raise RemoteError(f"远程文件超过 {max_bytes} 字节上限，拒绝读取: {path_str}") from e
     if r.returncode != 0:
         raise RemoteError(f"读取远程文件失败({r.returncode}): {path_str}: {_text(r)[:300]}")
     raw_marker = marker.encode()

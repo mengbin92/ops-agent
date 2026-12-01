@@ -36,6 +36,13 @@ class OpsxError(Exception):
     pass
 
 
+class OutputLimitExceeded(OpsxError):
+    """命令输出超过采集上限，进程已被终止。
+
+    单独一类：远程命令因此中断时，远端可能仍在执行，调用方须按 unknown 处理
+    而不是 failed。本机进程组已被 killpg，与超时同样归为明确失败。"""
+
+
 class TargetBusy(OpsxError):
     """目标正被另一次变更占用。单独一类是为了让调用方区分"并发冲突"与其它错误：
     前者要用自己的退出码/提示（不是"你的命令有问题"）。"""
@@ -47,6 +54,12 @@ class TargetBusy(OpsxError):
 REDACTED = "[已脱敏]"
 SECRET_ENV_KEYS = ("OPSAGENT_API_KEY", "OPSAGENT_A2A_TOKEN", "OPSAGENT_SMTP_PASSWORD")
 READ_OUTPUT_LIMIT = 32 * 1024 * 1024
+# 变更命令的输出上限：比只读路径宽（完整输出是执行证据），但不再无界——
+# Popen.communicate 会把 stdout+stderr 全量缓冲进内存。
+CHANGE_OUTPUT_LIMIT = 128 * 1024 * 1024
+# 快照/回滚链路把文件整份读进内存（本机 read_bytes，远程经 SSH stdout），
+# 超过它的文件不支持自动快照与回滚：报错中止变更，而不是把 agent 内存打满。
+SNAPSHOT_FILE_LIMIT = 1024 * 1024 * 1024
 _PEM_KEY = re.compile(r"-----BEGIN[ A-Z0-9]*PRIVATE KEY-----.*?-----END[ A-Z0-9]*PRIVATE KEY-----",
                       re.S)
 _AUTH_HEADER = re.compile(r"(?i)\b(authorization\s*:\s*(?:bearer|basic|token)\s+)\S+")
@@ -1477,9 +1490,15 @@ def _snapshot_file_into(d: Path, path_str: str, items: list) -> None:
     src = Path(path_str)
     if not src.is_file():
         raise OpsxError(f"快照源不是文件: {path_str}")
+    if src.stat().st_size > SNAPSHOT_FILE_LIMIT:
+        raise OpsxError(f"快照源超过 {SNAPSHOT_FILE_LIMIT} 字节上限，拒绝复制: {path_str}。"
+                        "快照整份读入内存，过大的文件请人工备份后再走变更流程")
     dest = d / "files" / str(src.resolve()).lstrip("/")
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dest)
+    if dest.stat().st_size > SNAPSHOT_FILE_LIMIT:
+        # 复制期间文件增长：不留超限副本（调用方会清理整个快照目录）
+        raise OpsxError(f"快照源在复制期间超过 {SNAPSHOT_FILE_LIMIT} 字节上限: {path_str}")
     items.append({
         "type": "file",
         "src": str(src.resolve()),
@@ -1565,7 +1584,7 @@ def capture_read_output(argv: list[str], timeout: float, max_bytes: int, *,
                             continue
                         size += len(chunk)
                         if size > max_bytes:
-                            raise OpsxError(f"采集输出超过 {max_bytes} 字节上限；请缩小范围")
+                            raise OutputLimitExceeded(f"采集输出超过 {max_bytes} 字节上限；请缩小范围")
                         key.data.extend(chunk)
             code = process.wait(timeout=max(0, deadline - time.monotonic()))
         except BaseException:
@@ -1685,6 +1704,53 @@ def load_snapshot(snapshot_id: str) -> tuple[Path, dict]:
 
 
 DIFF_LIMIT = 4000  # 回滚预览里的差异展示上限（按字符）
+DIFF_MAX_LINES = 2000   # 参与比对与脱敏的行数上限：difflib 近似 O(n·m)，大文件先截行再比
+
+
+def _head_lines(data: bytes) -> tuple[list[str], bool]:
+    """前 DIFF_MAX_LINES 行与"是否被截断"。非 UTF-8 抛 UnicodeDecodeError 交给调用方。"""
+    text = data.decode("utf-8")
+    lines, start = [], 0
+    while len(lines) < DIFF_MAX_LINES:
+        end = text.find("\n", start)
+        if end < 0:
+            if start < len(text):
+                lines.append(text[start:])
+            return lines, False
+        lines.append(text[start:end])
+        start = end + 1
+    return lines, start < len(text)
+
+
+def _diff_text(current: bytes, archived: bytes, src: str, snapshot_id: str) -> str:
+    try:
+        cur, cur_clipped = _head_lines(current)
+        old, old_clipped = _head_lines(archived)
+    except UnicodeDecodeError:
+        return "（二进制文件，差异从略）"
+    # 整段脱敏后再切行：私钥块跨行，逐行脱敏会让 PEM 正文漏出来。
+    cur = redact("\n".join(cur)).splitlines()
+    old = redact("\n".join(old)).splitlines()
+    if "\x00" in "\n".join(cur) or "\x00" in "\n".join(old):
+        return "（二进制文件，差异从略）"
+    diff = "\n".join(difflib.unified_diff(
+        cur, old, fromfile=f"当前 {src}", tofile=f"快照 {snapshot_id}", lineterm="", n=2))
+    clipped = cur_clipped or old_clipped
+    same = current == archived
+    if diff:
+        pass
+    elif same:
+        diff = "（内容与快照一致）"
+    elif clipped:
+        diff = (f"（前 {DIFF_MAX_LINES} 行的脱敏文本预览无差异；"
+                "变化可能在被脱敏的内容或之后的行）")
+    else:
+        diff = "（内容有变化，脱敏后的文本预览无差异）"
+    # 截行提示放在最前面而不是末尾：末尾会被 DIFF_LIMIT 截断砍掉，而这条提示正是
+    # 解释"预览为什么只覆盖文件开头"的那一句。完全一致时不必提示。
+    if clipped and not same:
+        diff = f"...[文件超过前 {DIFF_MAX_LINES} 行，差异只比对前 {DIFF_MAX_LINES} 行]\n{diff}"
+    return diff if len(diff) <= DIFF_LIMIT else diff[:DIFF_LIMIT] + "\n...[差异已截断]"
 
 
 def _local_restore_path(src: str) -> Path:
@@ -1714,25 +1780,11 @@ def _local_read_state(src: str) -> tuple[bool, bytes]:
             return False, b""
         if not stat.S_ISREG(info.st_mode):
             raise OpsxError(f"本机回滚路径不是普通文件: {src}")
+        if info.st_size > SNAPSHOT_FILE_LIMIT:
+            raise OpsxError(f"本机文件超过 {SNAPSHOT_FILE_LIMIT} 字节上限，无法读取做回滚前副本: {src}")
         return True, p.read_bytes()
     except OSError as e:
         raise OpsxError(f"回滚前读取当前文件失败 {src}: {e}") from e
-
-
-def _diff_text(current: bytes, archived: bytes, src: str, snapshot_id: str) -> str:
-    try:
-        cur = redact(current.decode("utf-8"))
-        old = redact(archived.decode("utf-8"))
-    except UnicodeDecodeError:
-        return "（二进制文件，差异从略）"
-    if "\x00" in cur or "\x00" in old:
-        return "（二进制文件，差异从略）"
-    diff = "\n".join(difflib.unified_diff(
-        cur.splitlines(), old.splitlines(), fromfile=f"当前 {src}",
-        tofile=f"快照 {snapshot_id}", lineterm="", n=2))
-    if not diff:
-        return "（内容与快照一致）" if current == archived else "（内容有变化，脱敏后的文本预览无差异）"
-    return diff if len(diff) <= DIFF_LIMIT else diff[:DIFF_LIMIT] + "\n...[差异已截断]"
 
 
 def rollback_plan(snapshot_id: str, read_state=None) -> dict:
@@ -2120,7 +2172,7 @@ def exec_change(
                     return 2, sid, output
             execution.update(rec["id"], phase="exec")
             dispatched = True   # 从这一刻起命令可能已经生效
-            capture = {"max_output_bytes": READ_OUTPUT_LIMIT} if read_only else {}
+            capture = {"max_output_bytes": READ_OUTPUT_LIMIT if read_only else CHANGE_OUTPUT_LIMIT}
             exit_code, status, output, err = run_change(cmd, timeout, **capture)
             if sid is None and not read_only:
                 # 变更没带任何回滚材料：明说，别让人误以为 ops_rollback 能救
@@ -2171,5 +2223,10 @@ def _run_change(cmd: str, timeout: int, *,
         return (4, "failed",
                 f"[opsx] 超时：命令超过 {timeout}s 未结束，已终止进程组",
                 f"超时 {timeout}s，进程组已终止")
+    except OutputLimitExceeded as e:
+        # 与超时同类：进程组已被终止，是明确的失败；但已输出的那部分不返回
+        return (1, "failed",
+                redact(f"[opsx] {e}；进程组已终止，变更可能只完成了一部分，"
+                       "请按执行记录核实"), f"{e}，进程组已终止")
     except (OSError, OpsxError) as e:
         return 1, "failed", redact(f"[opsx] 执行失败: {e}"), f"{type(e).__name__}: {e}"

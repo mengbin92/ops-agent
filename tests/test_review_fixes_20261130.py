@@ -272,5 +272,212 @@ class RedactPerformanceTests(unittest.TestCase):
                 self.assertEqual(core.redact(text), text)
 
 
+# --------------------------------------------------------------- P2
+# 变更命令输出无内存上限；快照/diff/回滚把整份文件读进内存且 diff 近似 O(n·m)。
+
+class OutputLimitTests(_StateMixin, unittest.TestCase):
+    def test_capture_raises_dedicated_exception(self):
+        with self.assertRaises(core.OutputLimitExceeded):
+            core.capture_read_output(
+                [sys.executable, "-c", "import sys; sys.stdout.write('x' * 100000)"], 10, 1000)
+
+    def test_change_output_limit_is_applied_through_exec_change(self):
+        cmd = f"{shlex.quote(sys.executable)} -c \"import sys; sys.stdout.write('y' * 200000)\""
+        self.assertNotEqual(core.classify(cmd)[0], "R0")
+        with patch.dict(os.environ, SECRET_ENV), \
+                patch.object(core, "CHANGE_OUTPUT_LIMIT", 4096):
+            core.approve(cmd, ttl_seconds=60)
+            code, _, output = core.exec_change(cmd, timeout=30, actor="review")
+        self.assertEqual(code, 1)
+        self.assertIn("进程组已终止", output)
+        rec = execution.find_latest(cmd)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["status"], "failed")
+        self.assertEqual(_sentinels(output), [])
+
+    def test_local_output_limit_is_a_clear_failure(self):
+        err = core.OutputLimitExceeded("采集输出超过 1 字节上限")
+        with patch.object(core, "run_shell", side_effect=err):
+            self.assertEqual(core._run_change("true", 10, max_output_bytes=1),
+                             (1, "failed", core.redact("[opsx] 采集输出超过 1 字节上限；进程组已终止，"
+                                                        "变更可能只完成了一部分，请按执行记录核实"),
+                              "采集输出超过 1 字节上限，进程组已终止"))
+
+    def test_local_timeout_stays_failed(self):
+        with patch.object(core, "run_shell", side_effect=subprocess.TimeoutExpired("sh", 5)):
+            code, status, out, _ = core._run_change("sleep 60", 5)
+        self.assertEqual((code, status), (4, "failed"))
+        self.assertIn("超时", out)
+
+    def test_other_errors_are_not_misreported_as_unknown(self):
+        with patch.object(core, "run_shell", side_effect=core.OpsxError("boom")):
+            self.assertEqual(core._run_change("true", 10)[:2], (1, "failed"))
+
+    def test_remote_output_limit_is_unknown_not_failed(self):
+        self.assertNotEqual(core.classify("systemctl restart app", "web1")[0], "R0")
+        with patch.object(remote, "_ssh", side_effect=core.OutputLimitExceeded("采集输出超过 10 字节上限")):
+            result = remote._run_remote_change("web1", "systemctl restart app", 30,
+                                                max_output_bytes=10)
+        self.assertEqual(result[:2], (1, "unknown"))
+        self.assertIn("远端命令可能仍在执行", result[2])
+
+    def test_remote_readonly_output_limit_stays_failed(self):
+        """只读命令没有副作用：超限就是明确失败，不能记成需要人工核实的 unknown。"""
+        self.assertEqual(core.classify("cat /etc/hosts", "web1")[0], "R0")
+        with patch.object(remote, "_ssh", side_effect=core.OutputLimitExceeded("采集输出超过 10 字节上限")):
+            result = remote._run_remote_change("web1", "cat /etc/hosts", 30, max_output_bytes=10)
+        self.assertEqual(result[:2], (1, "failed"))
+        self.assertIn("上限", result[2])
+
+    def test_remote_timeout_stays_unknown(self):
+        with patch.object(remote, "_ssh", side_effect=subprocess.TimeoutExpired("ssh", 30)):
+            self.assertEqual(remote._run_remote_change("web1", "true", 30)[:2], (4, "unknown"))
+
+    def test_remote_plain_error_is_still_failed(self):
+        with patch.object(remote, "_ssh", side_effect=remote.RemoteError("connection refused")):
+            self.assertEqual(remote._run_remote_change("web1", "true", 30)[:2], (1, "failed"))
+
+    def test_remote_read_passes_limit_to_ssh_and_converts_error(self):
+        seen = {}
+
+        def fake_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
+            seen.update(kwargs)
+            raise core.OutputLimitExceeded("采集输出超过 1048576 字节上限")
+
+        with patch.object(remote, "_ssh", fake_ssh):
+            with self.assertRaises(remote.RemoteError) as ctx:
+                remote._remote_read("web1", "/etc/app.conf", max_bytes=1024 * 1024)
+        self.assertEqual(seen, {"max_output_bytes": 1024 * 1024 + 4096})
+        self.assertIn("上限", str(ctx.exception))
+
+    def test_remote_read_default_limit_is_snapshot_limit(self):
+        seen = {}
+
+        def fake_ssh(name, cmd, stdin=None, timeout=120, **kwargs):
+            seen.update(kwargs)
+            raise remote.RemoteError("stop after recording")
+
+        with patch.object(remote, "_ssh", fake_ssh):
+            with self.assertRaises(remote.RemoteError):
+                remote._remote_read("web1", "/etc/app.conf")
+        self.assertEqual(seen, {"max_output_bytes": core.SNAPSHOT_FILE_LIMIT + 4096})
+
+
+class SnapshotSizeLimitTests(_StateMixin, unittest.TestCase):
+    def test_oversized_source_is_refused_before_copy(self):
+        src = self.root / "big.conf"
+        src.write_bytes(b"x" * 64)
+        with patch.object(core, "SNAPSHOT_FILE_LIMIT", 32):
+            with self.assertRaises(core.OpsxError) as ctx:
+                core.snapshot_file(str(src))
+        self.assertIn("上限", str(ctx.exception))
+        snaps = core.STATE_DIR / "snapshots"
+        self.assertFalse(snaps.exists() and any(snaps.iterdir()), "不得留下半截快照")
+
+    def test_file_at_limit_is_accepted(self):
+        src = self.root / "ok.conf"
+        src.write_bytes(b"x" * 32)
+        with patch.object(core, "SNAPSHOT_FILE_LIMIT", 32):
+            self.assertTrue(core.snapshot_file(str(src)))
+
+    def test_rollback_preview_refuses_oversized_current_file(self):
+        src = self.root / "app.conf"
+        src.write_bytes(b"version=1\n")
+        sid = core.snapshot_file(str(src))
+        src.write_bytes(b"version=2\n" + b"#" * 64)
+        with patch.object(core, "SNAPSHOT_FILE_LIMIT", 40):
+            with self.assertRaises(core.OpsxError) as ctx:
+                core.rollback_plan(sid)
+        self.assertIn("上限", str(ctx.exception))
+
+    def test_local_read_state_enforces_limit(self):
+        src = self.root / "state.conf"
+        src.write_bytes(b"x" * 100)
+        with patch.object(core, "SNAPSHOT_FILE_LIMIT", 99):
+            with self.assertRaises(core.OpsxError):
+                core._local_read_state(str(src))
+
+
+class DiffPreviewTests(unittest.TestCase):
+    PEM = ("-----BEGIN PRIVATE KEY-----\n"
+           "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7fixturebodyline\n"
+           "-----END PRIVATE KEY-----\n")
+
+    def test_private_key_body_never_leaks_into_preview(self):
+        current = ("server {\n" + self.PEM + "}\n").encode()
+        archived = b"server {\n}\n"
+        out = core._diff_text(current, archived, "/etc/app.conf", "snap-1")
+        self.assertNotIn("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7fixturebodyline", out)
+        self.assertNotIn("-----BEGIN", out)
+        self.assertIn(core.REDACTED, out)
+
+    def test_large_file_is_compared_by_head_lines_only(self):
+        base = [f"line {i:05d} value=a" for i in range(8000)]
+        cur = list(base)
+        old = list(base)
+        cur[10] = "line 00010 value=b"            # 前部改动：必须出现在预览里
+        old[7000] = "line 07000 value=old"        # 尾部改动：超出比对范围
+        start = time.monotonic()
+        out = core._diff_text("\n".join(cur).encode(), "\n".join(old).encode(), "f", "s")
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 2.0, f"diff 预览耗时 {elapsed:.2f}s")
+        self.assertIn("value=b", out)
+        self.assertIn("只比对前", out)
+
+    def test_change_only_beyond_head_still_reports_change(self):
+        cur = [f"line {i}" for i in range(2500)] + ["tail=new"]
+        old = [f"line {i}" for i in range(2500)] + ["tail=old"]
+        out = core._diff_text("\n".join(cur).encode(), "\n".join(old).encode(), "f", "s")
+        # 看不出差异时必须说清是"只比了开头"，不能让人以为是脱敏盖住了变化
+        self.assertIn("只比对前", out)
+        self.assertIn("前 2000 行的脱敏文本预览无差异", out)
+        self.assertNotIn("内容与快照一致", out)
+
+    def test_identical_large_file_does_not_warn(self):
+        data = ("\n".join(f"line {i}" for i in range(9000)) + "\n").encode()
+        self.assertEqual(core._diff_text(data, data, "f", "s"), "（内容与快照一致）")
+
+    def test_clipping_notice_survives_diff_limit_truncation(self):
+        cur = ("\n".join(f"line {i} new" for i in range(9000)) + "\n").encode()
+        old = ("\n".join(f"line {i} old" for i in range(9000)) + "\n").encode()
+        out = core._diff_text(cur, old, "f", "s")
+        self.assertIn("差异已截断", out)
+        self.assertTrue(out.startswith("...[文件超过前"), out[:80])
+
+    def test_change_on_last_kept_line_is_not_masked_by_clipping(self):
+        """第 2000 行恰在截断边界上：改动不能因为截行而看起来"一致"。"""
+        cur = [f"line {i}" for i in range(1999)] + ["edge=new"] + ["pad"] * 50
+        old = [f"line {i}" for i in range(1999)] + ["edge=old"] + ["pad"] * 50
+        out = core._diff_text("\n".join(cur).encode(), "\n".join(old).encode(), "f", "s")
+        self.assertIn("edge=new", out)
+
+    def test_identical_small_file_reports_consistent(self):
+        data = b"a\nb\nc\n"
+        self.assertEqual(core._diff_text(data, data, "f", "s"), "（内容与快照一致）")
+        # 仅脱敏导致文本相同（未截行）：沿用原文案
+        cur = b"password=aaa\n"
+        old = b"password=bbb\n"
+        self.assertEqual(core._diff_text(cur, old, "f", "s"), "（内容有变化，脱敏后的文本预览无差异）")
+
+    def test_binary_is_skipped_and_diff_is_capped(self):
+        self.assertEqual(core._diff_text(b"a\x00b", b"a", "f", "s"), "（二进制文件，差异从略）")
+        self.assertEqual(core._diff_text(b"\xff\xfe", b"a", "f", "s"), "（二进制文件，差异从略）")
+        cur = "\n".join(f"line {i} new" for i in range(2000)).encode()
+        old = "\n".join(f"line {i} old" for i in range(2000)).encode()
+        out = core._diff_text(cur, old, "f", "s")
+        self.assertLessEqual(len(out), core.DIFF_LIMIT + 40)
+        self.assertIn("差异已截断", out)
+
+    def test_head_lines_reports_clipping(self):
+        data = b"a\nb\nc"
+        self.assertEqual(core._head_lines(data), (["a", "b", "c"], False))
+        with patch.object(core, "DIFF_MAX_LINES", 2):
+            self.assertEqual(core._head_lines(data), (["a", "b"], True))
+            # 末尾换行符之后没有内容：不算"还有第 3 行"
+            self.assertEqual(core._head_lines(b"a\nb\n"), (["a", "b"], False))
+            self.assertEqual(core._head_lines(b"a\nb\n\n"), (["a", "b"], True))
+            self.assertEqual(core._head_lines(b"a\nb"), (["a", "b"], False))
+
+
 if __name__ == "__main__":
     unittest.main()
