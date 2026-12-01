@@ -172,5 +172,46 @@ class ChildEnvironmentTests(_StateMixin, unittest.TestCase):
         self.assertNotIn("OPSAGENT_API_KEY", output)
 
 
+# --------------------------------------------------------------- S4
+# ops_audit 的 tail 无上限：整份审计日志（最多 10 MiB）可被一次拉进模型上下文。
+
+class AuditTailBoundTests(_StateMixin, unittest.TestCase):
+    def _seed(self, count):
+        core.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lines = [{"ts": "2026-11-30T00:00:00+08:00", "action": "check",
+                  "cmd": f"review fixture {i}"} for i in range(count)]
+        (core.STATE_DIR / "audit.jsonl").write_text(
+            "\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+    @staticmethod
+    def _tail(count, args=None):
+        call = {"tail": count} if args is None else args
+        payload = json.loads(mcp_server.call_tool("ops_audit", call)["content"][0]["text"])
+        return payload["events"]
+
+    def test_tail_over_200_is_rejected(self):
+        self._seed(5)
+        for bad in (201, 100000, -1, "50", True, 1.5):
+            with self.subTest(tail=bad), self.assertRaises(core.OpsxError):
+                mcp_server.call_tool("ops_audit", {"tail": bad})
+
+    def test_tail_bound_is_not_silently_clamped(self):
+        self._seed(5)
+        with self.assertRaises(core.OpsxError):
+            mcp_server.call_tool("ops_audit", {"tail": 999999})
+        self.assertEqual(len(self._tail(5)), 5)
+
+    def test_tail_zero_returns_no_rows(self):
+        self._seed(5)
+        self.assertEqual(self._tail(0), [])
+
+    def test_tail_200_and_default_work(self):
+        self._seed(5)
+        self.assertEqual(len(self._tail(200)), 5)
+        self.assertEqual(len(self._tail(None, {})), 5, "缺省 tail=20")
+        self.assertEqual(len(self._tail(2)), 2)
+        self.assertIn("review fixture 4", json.dumps(self._tail(1), ensure_ascii=False))
+
+
 if __name__ == "__main__":
     unittest.main()

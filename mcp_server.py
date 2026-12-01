@@ -141,7 +141,8 @@ TOOLS = [
     }, read_only=True),
     _tool("ops_audit", "查看审计日志（只读）", {
         "type": "object",
-        "properties": {"tail": {"type": "integer", "default": 20}},
+        "properties": {"tail": {"type": "integer", "default": 20,
+                                "description": "最近 N 条（0-200，默认 20）"}},
     }, read_only=True),
 ]
 
@@ -259,8 +260,10 @@ def call_tool(name, args):
         return _result(core.collect_state())
     if name == "ops_audit":
         tail = args.get("tail", 20)
-        if tail < 0:
-            raise core.OpsxError("tail 不能为负数")
+        # 与 ops_executions / events / schedule runs 同一上限：无界 tail 会把整份
+        # 审计日志（最多 10 MiB）拉进模型上下文。0 沿用旧语义：不取任何行。
+        if type(tail) is not int or not 0 <= tail <= 200:
+            raise core.OpsxError("tail 须为 0-200 的整数")
         path = core.STATE_DIR / "audit.jsonl"
         events = []
         if tail and path.exists():
