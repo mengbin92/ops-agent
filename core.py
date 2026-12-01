@@ -66,6 +66,12 @@ _AUTH_HEADER = re.compile(r"(?i)\b(authorization\s*:\s*(?:bearer|basic|token)\s+
 _SECRET_NAME = re.compile(
     r"(?i)(?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key|"
     r"private[_-]?key|credential|auth)")
+# 普通词恰好含凭据关键字（author / authority / secretary / tokenizer…）：不是键名。
+# 用显式白名单而不是收紧关键字——不在表里的词仍按凭据方向处理，宁可多脱不可漏脱。
+_BENIGN_NAME = re.compile(
+    r"(?i)^(?:[a-z0-9]+[_\-.])?"
+    r"(?:authors?|authored|authoring|authorit(?:y|ies)|secretar(?:y|ies)|tokeni[sz]\w*)"
+    r"(?:[_\-.](?:name|names|email|id|url|date|time|by|info|since|until))?$")
 # 键名两段刻意有界（{0,64}）：无界的 `[A-Za-z0-9_.-]*` 会在每个词边界把剩余整段
 # 扫到串尾再回溯，连字符/点密集的长串（minified JS、URL-safe base64、签名段）是
 # 平方级耗时——4.5 万字符 8 秒、32 万字符要数小时，脱敏本身就能把 agent 卡死。
@@ -127,6 +133,18 @@ _CONTENT_READERS = frozenset({
 MAX_SENSITIVE_GLOB_MATCHES = 1024
 
 
+def _secret_name(name) -> bool:
+    """键名/词是否指向凭据。普通词（author 等）虽含关键字也不算。"""
+    key = str(name).strip()
+    return bool(_SECRET_NAME.search(key)) and not _BENIGN_NAME.match(key)
+
+
+def _redact_kv(match) -> str:
+    if not _secret_name(match.group(2)):
+        return match.group(0)
+    return match.group(1) + match.group(2) + match.group(1) + match.group(3) + REDACTED
+
+
 def redact(text: str) -> str:
     """把常见凭据/私钥换成占位符；幂等，可重复用于同一段文本。"""
     if not isinstance(text, str) or not text:
@@ -137,8 +155,7 @@ def redact(text: str) -> str:
             text = text.replace(secret, REDACTED)
     text = _PEM_KEY.sub(REDACTED + " 私钥", text)
     text = _AUTH_HEADER.sub(r"\1" + REDACTED, text)
-    text = _SECRET_KV.sub(
-        lambda m: m.group(1) + m.group(2) + m.group(1) + m.group(3) + REDACTED, text)
+    text = _SECRET_KV.sub(_redact_kv, text)
     return _TOKEN.sub(REDACTED, text)
 
 
@@ -154,7 +171,7 @@ def redact_obj(value, *, leaf=None):
     if isinstance(value, str):
         return leaf(value)
     if isinstance(value, dict):
-        return {k: (REDACTED if isinstance(v, str) and v and _SECRET_NAME.search(str(k))
+        return {k: (REDACTED if isinstance(v, str) and v and _secret_name(k)
                     else redact_obj(v, leaf=leaf)) for k, v in value.items()}
     if isinstance(value, list):
         return [redact_obj(v, leaf=leaf) for v in value]

@@ -49,7 +49,9 @@ class AgentReviewTests(unittest.TestCase):
 
     def write_session(self, record):
         path = core.STATE_DIR / "sessions" / "legacy.jsonl"
-        path.parent.mkdir(exist_ok=True)
+        # parents=True：多次调用时目录已存在；某些宿主（如 WorkBuddy 沙箱）对
+        # 已存在目录的 mkdir(exist_ok=True) 会误报 EEXIST，带 parents 则正常。
+        path.parent.mkdir(parents=True, exist_ok=True)
         header = {"format": 1, "id": "legacy"}
         path.write_text(json.dumps(header) + "\n" + json.dumps(record) + "\n",
                         encoding="utf-8")

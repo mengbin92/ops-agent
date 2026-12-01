@@ -714,6 +714,107 @@ class BoundedTaskStoreRealSdkTests(unittest.TestCase):
         asyncio.run(scenario())
 
 
+# --------------------------------------------------------------- 顺带发现
+# 1) 普通词含凭据关键字被过度脱敏；2) schedule.remove 的短前缀撞车；3) 见上面的 P3。
+
+class OverRedactionTests(unittest.TestCase):
+    """author/authority 这类词不是键名；但收紧时不能让真实凭据键漏掉。"""
+
+    def test_ordinary_words_are_no_longer_redacted(self):
+        for text in ("author: mengbin", "Author: Meng Bin <a@example.test>",
+                     "AUTHOR=ops team", '"author": "mengbin"',
+                     "author_email: a@example.test", "author-name: someone",
+                     "Authority: CN=Test Root CA", "secretary: (vacant)",
+                     "tokenizer: bert-base", "co-authored-by: someone"):
+            with self.subTest(text=text):
+                self.assertEqual(core.redact(text), text)
+                self.assertEqual(core.redact_obj({"author": "mengbin", "author_email": "x@y.z"}),
+                                 {"author": "mengbin", "author_email": "x@y.z"})
+
+    REAL_KEYS = [
+        "password=hunter2", "PASSWORD: x", "db_password: hunter2", "DB_PASSWORD=x",
+        "export DATABASE_PASSWORD='p@ss'", "password1=secret", "passwd: x",
+        "secret: top", "client_secret=abc", "CLIENT_SECRET: abc", "secretKey: abc",
+        "token=abc", "access_token: abc", "ACCESS_TOKEN=abc", "refresh_token=abc",
+        "authToken: abc", "authtoken=abc", "csrftoken=abc", "X-Auth-Token: abc",
+        "api_key: abc", "api-key=abc", "x-api-key: abc", "apiKey: abc", "apikey=abc",
+        "AWS_SECRET_ACCESS_KEY=wJalr", "AWS_ACCESS_KEY_ID=AKIA", "PRIVATE_KEY=x",
+        "private_key: x", "credential: x", "credentials: x", "Authorization: xyz",
+        "authorization=xyz", "auth: basic", "secrets: |", "tokens: 1500",
+        "author_token=abc", "x_authorization: abc", "git_author_token: abc",
+    ]
+
+    def test_real_credential_keys_are_still_redacted(self):
+        for text in self.REAL_KEYS:
+            with self.subTest(text=text):
+                out = core.redact(text)
+                self.assertIn(core.REDACTED, out)
+                self.assertEqual(core.redact(out), out, "脱敏须幂等")
+
+    def test_dict_values_under_secret_keys_are_still_redacted(self):
+        obj = {"Authorization": "Bearer x", "client_secret": "s", "x-auth-token": "t",
+               "author": "mengbin", "list": [{"token": "t", "author": "m"}]}
+        out = core.redact_obj(obj)
+        for key in ("Authorization", "client_secret", "x-auth-token"):
+            self.assertEqual(out[key], core.REDACTED)
+        self.assertEqual(out["author"], "mengbin")
+        self.assertEqual(out["list"][0], {"token": core.REDACTED, "author": "m"})
+
+    def test_benign_list_does_not_relax_real_secrets(self):
+        # 白名单只放行"关键字尾部本身是普通词"的键；仍含 password/token/authorization 的照脱
+        for key in ("author_token", "authorToken", "secretary_password", "x_authorization",
+                    "co-author-password", "git_author_token"):
+            self.assertTrue(core._secret_name(key), key)
+        for key in ("author", "AUTHORS", "authority", "author_email", "tokenizer",
+                    "co-authored-by", "git_author", "maintainer_author", "token_author"):
+            self.assertFalse(core._secret_name(key), key)
+
+
+class SchedulePrefixCollisionTests(_StateMixin, unittest.TestCase):
+    """_find 的"前缀不唯一"是正确行为：撞前缀时报错而不是删错，完整 id 总能删。"""
+
+    def test_colliding_short_prefix_is_rejected_and_full_id_works(self):
+        from agent import schedule
+        core.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        schedule._save([
+            {"id": "sch-1bd3cd", "prompt": "a", "enabled": True, "every_seconds": 60,
+             "next_run": 0},
+            {"id": "sch-1bdac8", "prompt": "b", "enabled": True, "every_seconds": 60,
+             "next_run": 0},
+        ], {})
+        with self.assertRaises(schedule.ScheduleError) as ctx:
+            schedule.remove("sch-1bd")
+        self.assertIn("前缀不唯一", str(ctx.exception))
+        self.assertEqual(schedule.remove("sch-1bd3cd")["id"], "sch-1bd3cd")
+        self.assertEqual([e["id"] for e in schedule.list_entries()], ["sch-1bdac8"])
+
+    def test_generated_ids_that_collide_on_three_hex_digits(self):
+        """把 uuid 固定成前 3 位相同：selftest 那种写法会撞车，完整 id 与 4 位前缀不受影响。"""
+        from agent import schedule
+
+        class Fixed:
+            def __init__(self, hexes):
+                self.hexes, self.i = hexes, 0
+
+            def uuid4(self):
+                value = self.hexes[self.i % len(self.hexes)]
+                self.i += 1
+                return SimpleNamespace(hex=value)
+
+        core.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with patch.object(schedule.uuid, "uuid4", side_effect=Fixed(["1bd3cd" + "0" * 26,
+                                                                      "1bdac8" + "0" * 26]).uuid4):
+            first = schedule.add("first", every_seconds=60)
+            second = schedule.add("second", every_seconds=60)
+        self.assertEqual(first["id"], "sch-1bd3cd")
+        self.assertEqual(second["id"], "sch-1bdac8")
+        prefix = first["id"][:7]
+        while second["id"].startswith(prefix) and len(prefix) < len(first["id"]):
+            prefix += first["id"][len(prefix)]
+        self.assertEqual(prefix, "sch-1bd3")
+        self.assertEqual(schedule.remove(prefix)["id"], first["id"])
+
+
 # --------------------------------------------------------------- S3
 # remember / schedule 的写操作此前免确认：被注入的指令可以给自己排无人值守任务、
 # 或往每轮都进 system prompt 的长期记忆里写"事实"。

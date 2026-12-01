@@ -2010,8 +2010,12 @@ def test_schedule_store_and_due():
     events = [json.loads(l)["event"] for l in
               (core.STATE_DIR / "audit.jsonl").read_text().strip().splitlines()[-4:]]
     assert events.count("schedule-run") == 2
-    # remove 支持唯一前缀
-    assert schedule.remove(entry["id"][:7])["id"] == entry["id"]
+    # remove 支持唯一前缀。前缀长度取到与另一条 id 区分开为止：固定取 7 位时，
+    # 两条随机 id 的前 3 位十六进制约有 1/4096 概率相同，_find 会报"前缀不唯一"。
+    prefix = entry["id"][:7]
+    while daily["id"].startswith(prefix) and len(prefix) < len(entry["id"]):
+        prefix += entry["id"][len(prefix)]
+    assert schedule.remove(prefix)["id"] == entry["id"]
     assert schedule.remove(daily["id"])["id"] == daily["id"]
     assert schedule.list_entries() == []
     (core.STATE_DIR / "schedules.json").unlink(missing_ok=True)
