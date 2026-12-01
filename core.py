@@ -142,15 +142,22 @@ def redact(text: str) -> str:
     return _TOKEN.sub(REDACTED, text)
 
 
-def redact_obj(value):
-    """会话记录脱敏：字符串脱敏，dict/list 递归复制（不改原对象）。"""
+def redact_obj(value, *, leaf=None):
+    """会话记录脱敏：字符串脱敏，dict/list 递归复制（不改原对象）。
+
+    leaf：替换叶子字符串的处理（接收并返回一个值），默认 redact。它同时是各持久化
+    通道（会话装载、执行记录、事件…）共用的"嵌套过深"闸门——递归形状只在这里定义
+    一次。只想借这道闸门探测结构、不需要真脱敏的调用方（会话列表）传一个原样返回的
+    leaf：遍历路径与栈消耗完全相同，但不跑正则。
+    """
+    leaf = leaf or redact
     if isinstance(value, str):
-        return redact(value)
+        return leaf(value)
     if isinstance(value, dict):
         return {k: (REDACTED if isinstance(v, str) and v and _SECRET_NAME.search(str(k))
-                    else redact_obj(v)) for k, v in value.items()}
+                    else redact_obj(v, leaf=leaf)) for k, v in value.items()}
     if isinstance(value, list):
-        return [redact_obj(v) for v in value]
+        return [redact_obj(v, leaf=leaf) for v in value]
     return value
 
 

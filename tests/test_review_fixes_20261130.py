@@ -855,5 +855,72 @@ class A2ARememberBindingTests(_LoopMixin, _StateMixin, unittest.TestCase):
         self.assertIn("已记录", out)
 
 
+# --------------------------------------------------------------- P4
+# list_sessions 对每条记录整棵脱敏，只为了借 redact_obj 探测嵌套深度：占耗时 87%。
+
+class SessionListGateTests(_StateMixin, unittest.TestCase):
+    def _write(self, sid, records):
+        d = core.STATE_DIR / "sessions"
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / f"{sid}.jsonl"
+        p.write_text("\n".join(json.dumps(r) for r in
+                               [{"format": 1, "id": sid, "created": 0}] + records) + "\n",
+                     encoding="utf-8")
+        return p
+
+    def test_leaf_only_walk_is_structurally_identical_and_unchanged(self):
+        rec = {"role": "user", "content": "password=hunter2", "meta": {"a": ["x", {"b": "y"}], "n": 5}}
+        same = core.redact_obj(rec, leaf=session._same)
+        self.assertEqual(same, rec, "原样叶子不脱敏")
+        self.assertIsNot(same["meta"], rec["meta"], "仍是复制，不改原对象")
+        self.assertEqual(core.redact_obj(rec)["content"], "password=" + core.REDACTED)
+        self.assertEqual(core.redact_obj({"password": "hunter2"})["password"], core.REDACTED)
+
+    def test_listing_matches_loading_for_deep_nesting(self):
+        # 用字符串拼出 1500 层嵌套：测试自身不触发解释器递归；无论 json 解码还是
+        # redact_obj 先触顶，装载与列表都必须拒绝它（错误文案一致）。
+        deep = '{"role":"user","content":"x","meta":' + '{"child":' * 1500 + "{}" + "}" * 1500 + "}"
+        self._write("deep-ok", [{"role": "user", "content": "fine", "meta": {"a": {"b": {"c": 1}}}}])
+        (core.STATE_DIR / "sessions" / "deep-bad.jsonl").write_text(
+            json.dumps({"format": 1, "id": "deep-bad", "created": 0}) + "\n" + deep + "\n",
+            encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "嵌套过深|损坏"):
+            session.Session("deep-bad")
+        self.assertEqual([s["id"] for s in session.list_sessions()], ["deep-ok"])
+
+    def test_gate_is_shared_with_load(self):
+        """装载侧 redact_obj 抛 RecursionError 时，列表必须同步排除——同一道闸门。"""
+        self._write("legacy", [{"role": "user", "content": "message"}])
+        self.assertEqual(len(session.list_sessions()), 1)
+        with patch.object(core, "redact_obj", side_effect=RecursionError("limit")):
+            with self.assertRaises(ValueError):
+                session.Session("legacy")
+            self.assertEqual(session.list_sessions(), [])
+
+    def test_preview_is_redacted_and_counts_turns(self):
+        self._write("s1", [{"role": "user", "content": "先看下 password=hunter2 这一项"},
+                           {"role": "assistant", "content": "ok"},
+                           {"role": "user", "content": "second"}])
+        out = session.list_sessions()
+        self.assertEqual(out[0]["turns"], 2)
+        self.assertNotIn("hunter2", out[0]["preview"])
+        self.assertTrue(out[0]["preview"].startswith("先看下 password=" + core.REDACTED))
+
+    def test_listing_skips_full_redaction_of_unused_records(self):
+        tool_out = {"role": "tool", "tool_call_id": "c", "name": "bash",
+                    "content": "[exit=0]\n" + "status=200 token=abc a=1 b=2\n" * 60}
+        for i in range(60):
+            self._write(f"perf-{i:04d}", [{"role": "user", "content": "q"}] + [tool_out] * 50)
+        start = time.monotonic()
+        first = session.list_sessions()
+        fast = time.monotonic() - start
+        self.assertEqual(len(first), 60)
+        with patch.object(session, "_same", core.redact):   # 旧行为：每条记录整棵脱敏
+            start = time.monotonic()
+            session.list_sessions()
+            slow = time.monotonic() - start
+        self.assertLess(fast, slow * 0.75, f"只走结构遍历应明显快于整棵脱敏（{fast:.2f}s vs {slow:.2f}s）")
+
+
 if __name__ == "__main__":
     unittest.main()
